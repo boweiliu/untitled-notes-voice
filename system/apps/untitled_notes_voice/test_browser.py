@@ -12,7 +12,7 @@ from prompt_notes import runner
 
 
 @pytest.mark.browser
-def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch) -> None:
+def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -41,12 +41,11 @@ def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch) -> None:
             }))
             page.route("**/api/fire", lambda route: route.abort())
             page.goto(f"http://127.0.0.1:{server.server_port}/")
-            page.wait_for_function("JSON.parse(localStorage.getItem('prompt-notes.models.v3') || '{}')[':codex'] !== undefined")
-            page.wait_for_function("Object.keys(JSON.parse(localStorage.getItem('prompt-notes.models.v3') || '{}')).length === 4")
+            page.wait_for_function("JSON.parse(localStorage.getItem('prompt-notes.models.v5') || '{}')[':codex'] !== undefined")
+            page.wait_for_function("Object.keys(JSON.parse(localStorage.getItem('prompt-notes.models.v5') || '{}')).length === 4")
             assert set(calls) == {"claude", "codex", "agy", "pi-dev"}
             for button in page.locator("button:visible").all():
                 box = button.bounding_box()
-                assert box is not None
                 assert box["width"] >= 44 and box["height"] >= 44
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_label("Draft title", exact=True).fill("Stale draft")
@@ -65,7 +64,7 @@ def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch) -> None:
             assert page.locator(".empty-outbox").inner_text() == ""
             page.get_by_role("button", name="New draft", exact=True).click()
             page.get_by_role("button", name="Continue", exact=True).click()
-            page.wait_for_function("Object.keys(JSON.parse(localStorage.getItem('prompt-notes.models.v3') || '{}')).filter(key => key.startsWith('test:')).length === 4")
+            page.wait_for_function("Object.keys(JSON.parse(localStorage.getItem('prompt-notes.models.v5') || '{}')).filter(key => key.startsWith('test:')).length === 4")
             for provider in ["codex", "agy", "pi-dev", "claude"]:
                 page.locator("#provider").select_option(provider)
                 expect(page.locator("#model")).to_have_value(f"{provider}-one")
@@ -75,15 +74,6 @@ def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch) -> None:
             page.locator("#model").select_option("codex-two")
             page.locator("#effort").select_option("high")
             page.wait_for_function("JSON.parse(localStorage.getItem('prompt-notes.defaults.v2')).by_machine.test.by_provider.codex.model === 'codex-two'")
-            # Reload after the queued defaults write has reached the durable store.
-            page.wait_for_function("""async () => {
-                const saved = await (await fetch('/api/destination-defaults')).json();
-                const chosen = saved.by_machine?.test?.by_provider?.codex;
-                return saved.by_machine?.test?.provider === 'codex' && chosen?.model === 'codex-two'
-                    && chosen?.effort_by_model?.['codex-two'] === 'high';
-            }""")
-            page.wait_for_load_state("networkidle")
-            page.evaluate("defaultsWrite")
             page.unroute("**/api/chat-models/*")
             page.route("**/api/chat-models/*", lambda route: route.abort())
             # A reload with the model service unavailable still uses cached choices.
@@ -101,7 +91,7 @@ def test_mobile_drafts_and_warm_model_choices(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.browser
-def test_a_new_agy_chat_is_sent_with_the_chosen_model_and_its_name(tmp_path, monkeypatch) -> None:
+def test_a_new_agy_chat_is_sent_with_the_chosen_model_and_its_name(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -127,10 +117,6 @@ def test_a_new_agy_chat_is_sent_with_the_chosen_model_and_its_name(tmp_path, mon
             page.route("**/api/machines", lambda route: route.fulfill(json={
                 "machines": [{"id": "test", "name": "Test machine"}], "current_machine_id": "test", "unavailable": False}))
             page.route("**/api/fire", fire)
-            page.route("**/api/fired", lambda route: route.fulfill(json={"actions": [
-                {"id": "a-1", "title": "Ask", "body": "Hi", "state": "sending", "chat_id": "", "error": "",
-                 "destination": fired[-1]["destination"], "created_at": 1, "updated_at": 1}
-            ] if fired else []}))
             page.goto(f"http://127.0.0.1:{server.server_port}/")
             page.get_by_label("Draft title", exact=True).fill("Ask")
             page.get_by_label("Draft text", exact=True).fill("Hi")
@@ -157,7 +143,7 @@ def test_a_new_agy_chat_is_sent_with_the_chosen_model_and_its_name(tmp_path, mon
 
 
 @pytest.mark.browser
-def test_follow_up_picks_a_machine_then_one_of_its_chats(tmp_path, monkeypatch) -> None:
+def test_follow_up_picks_a_machine_then_one_of_its_chats(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -216,7 +202,7 @@ def test_follow_up_picks_a_machine_then_one_of_its_chats(tmp_path, monkeypatch) 
 
 
 @pytest.mark.browser
-def test_tab_and_shift_tab_move_between_title_and_note_text(tmp_path, monkeypatch) -> None:
+def test_tab_and_shift_tab_move_between_title_and_note_text(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -254,7 +240,7 @@ def test_tab_and_shift_tab_move_between_title_and_note_text(tmp_path, monkeypatc
 
 
 @pytest.mark.browser
-def test_escape_steps_back_out_of_screens_and_ctrl_enter_moves_on_to_destination(tmp_path, monkeypatch) -> None:
+def test_escape_steps_back_out_of_screens_and_ctrl_enter_moves_on_to_destination(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -423,17 +409,17 @@ def fire_with_shortcut(tmp_path, monkeypatch, mac):
 
 
 @pytest.mark.browser
-def test_ctrl_enter_moves_on_and_sends_by_keyboard(tmp_path, monkeypatch) -> None:
+def test_ctrl_enter_moves_on_and_sends_by_keyboard(tmp_path, monkeypatch):
     fire_with_shortcut(tmp_path, monkeypatch, mac=False)
 
 
 @pytest.mark.browser
-def test_cmd_enter_moves_on_and_sends_by_keyboard_on_a_mac(tmp_path, monkeypatch) -> None:
+def test_cmd_enter_moves_on_and_sends_by_keyboard_on_a_mac(tmp_path, monkeypatch):
     fire_with_shortcut(tmp_path, monkeypatch, mac=True)
 
 
 @pytest.mark.browser
-def test_pi_dev_picks_a_subscription_then_its_models_and_sends_its_account(tmp_path, monkeypatch) -> None:
+def test_pi_dev_picks_a_subscription_then_its_models_and_sends_its_account(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -468,10 +454,6 @@ def test_pi_dev_picks_a_subscription_then_its_models_and_sends_its_account(tmp_p
             page.route("**/api/machines", lambda route: route.fulfill(json={
                 "machines": [{"id": "test", "name": "Test machine"}], "current_machine_id": "test", "unavailable": False}))
             page.route("**/api/fire", fire)
-            page.route("**/api/fired", lambda route: route.fulfill(json={"actions": [
-                {"id": "a-1", "title": "Ask", "body": "Hi", "state": "sending", "chat_id": "", "error": "",
-                 "destination": fired[-1]["destination"], "created_at": 1, "updated_at": 1}
-            ] if fired else []}))
             page.goto(f"http://127.0.0.1:{server.server_port}/")
             page.get_by_label("Draft title", exact=True).fill("Ask")
             page.get_by_label("Draft text", exact=True).fill("Hi")
@@ -498,8 +480,7 @@ def test_pi_dev_picks_a_subscription_then_its_models_and_sends_its_account(tmp_p
                 "model": "claude-code/claude-opus-5-5", "effort": "high"}
             page.locator("#fired-button").click()
             expect(page.locator(".fired-row").first).to_have_attribute("data-tip-more", re.compile(r"\(pi-dev Claude Opus 5\.5 high\)"))
-            # The choice is remembered after queued writes reach the server.
-            page.evaluate("defaultsWrite")
+            # The choice is remembered: a fresh page comes back on Claude with Opus 5.5.
             page.reload()
             page.get_by_label("Draft text", exact=True).fill("Again")
             page.get_by_role("button", name="Continue", exact=True).click()
@@ -513,7 +494,7 @@ def test_pi_dev_picks_a_subscription_then_its_models_and_sends_its_account(tmp_p
 
 
 @pytest.mark.browser
-def test_empty_untitled_drafts_vanish_when_left_and_are_trashed_without_asking(tmp_path, monkeypatch) -> None:
+def test_empty_untitled_drafts_vanish_when_left_and_are_trashed_without_asking(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

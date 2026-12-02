@@ -23,7 +23,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "icon.svg"
@@ -49,7 +49,7 @@ def square_corners(svg: str) -> str:
     return squared
 
 
-def farthest_mark_distance(page: Page, svg: str) -> float:
+def farthest_mark_distance(page, svg: str) -> float:
     """Largest distance from the tile centre to any point of the mark (the non-tile paths)."""
     page.set_content(f'<body style="margin:0">{svg}</body>')
     return page.evaluate(

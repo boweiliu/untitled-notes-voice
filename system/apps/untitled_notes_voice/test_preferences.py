@@ -9,7 +9,24 @@ from werkzeug.serving import make_server
 from prompt_notes import preferences, runner
 
 
-def test_legacy_preferences_belong_only_to_their_last_machine() -> None:
+def test_a_cursor_provider_choice_becomes_the_cursor_subscription():
+    old = {"machine": "one", "provider": "cursor", "by_provider": {
+        "cursor": {"model": "cursor/grok-4.7-fast", "effort_by_model": {"cursor/grok-4.7-fast": "high"}},
+        "pi-dev": {"subscription": "account:grok", "model": "", "by_subscription": {
+            "account:grok": {"model": "xai/grok-4.7", "effort_by_model": {}}}}}}
+    saved = preferences.normalize(old)
+    machine = saved["by_machine"]["one"]
+    assert machine["provider"] == "pi-dev"
+    assert "cursor" not in machine["by_provider"]
+    pi = machine["by_provider"]["pi-dev"]
+    assert pi["subscription"] == "cursor"
+    assert pi["by_subscription"]["cursor"]["model"] == "cursor/grok-4.7-fast"
+    assert pi["by_subscription"]["cursor"]["effort_by_model"]["cursor/grok-4.7-fast"] == "high"
+    assert pi["by_subscription"]["account:grok"]["model"] == "xai/grok-4.7"
+    assert runner.app.test_client().put("/api/destination-defaults", json=old).status_code == 200
+
+
+def test_legacy_preferences_belong_only_to_their_last_machine():
     old = {"machine": "one", "provider": "pi-dev", "by_provider": {"pi-dev": {
         "subscription": "claude", "model": "opus", "model_by_subscription": {"claude": "opus", "codex": "gpt"},
         "effort_by_model": {"opus": "high", "gpt": "low"}}}}
@@ -21,22 +38,21 @@ def test_legacy_preferences_belong_only_to_their_last_machine() -> None:
     assert "by_machine" not in old
 
 
-def test_old_or_stale_clients_cannot_erase_other_machines(monkeypatch) -> None:
-    monkeypatch.delenv("MNGR_AGENT_ID", raising=False)
+def test_old_or_stale_clients_cannot_erase_other_machines():
     client = runner.app.test_client()
     first = {"machine": "one", "provider": "codex", "by_provider": {"codex": {"model": "gpt", "effort_by_model": {"gpt": "high"}}}}
     assert client.put("/api/destination-defaults", json=first).status_code == 200
-    stale = client.get("/api/destination-defaults").get_json()
+    stale = client.get("/api/destination-defaults").json
     second = {"machine": "two", "provider": "claude", "by_provider": {"claude": {"model": "opus", "effort_by_model": {"opus": "low"}}}}
     assert client.put("/api/destination-defaults", json=second).status_code == 200
     stale["by_machine"]["one"]["by_provider"]["codex"]["effort_by_model"]["gpt"] = "max"
     assert client.put("/api/destination-defaults", json=stale).status_code == 200
-    saved = client.get("/api/destination-defaults").get_json()
+    saved = client.get("/api/destination-defaults").json
     assert saved["by_machine"]["two"]["by_provider"]["claude"]["model"] == "opus"
     assert saved["by_machine"]["one"]["by_provider"]["codex"]["effort_by_model"]["gpt"] == "max"
     # An unrefreshed legacy tab writes only its selected machine, too.
     assert client.put("/api/destination-defaults", json=second).status_code == 200
-    assert len(client.get("/api/destination-defaults").get_json()["by_machine"]) == 2
+    assert len(client.get("/api/destination-defaults").json["by_machine"]) == 2
 
 
 @pytest.mark.parametrize("patch", [
@@ -44,12 +60,12 @@ def test_old_or_stale_clients_cannot_erase_other_machines(monkeypatch) -> None:
     {"by_machine": {"one": {"provider": "invalid", "by_provider": {}}}},
     {"by_machine": {"one": {"provider": "pi-dev", "by_provider": {"pi-dev": {"by_subscription": {"claude": {"effort_by_model": {"opus": 1}}}}}}}},
 ])
-def test_invalid_nested_preferences_are_rejected(patch) -> None:
+def test_invalid_nested_preferences_are_rejected(patch):
     assert runner.app.test_client().put("/api/destination-defaults", json={"machine": "one", **patch}).status_code == 400
 
 
 @pytest.mark.browser
-def test_switching_machines_providers_and_subscriptions_restores_each_scopes_choices(tmp_path) -> None:
+def test_switching_machines_providers_and_subscriptions_restores_each_scopes_choices(tmp_path):
     client = runner.app.test_client()
     client.put("/api/destination-defaults", json={"machine": "one", "provider": "codex", "by_provider": {
         "codex": {"model": "codex-two", "effort_by_model": {"codex-two": "high"}}}})
@@ -62,7 +78,7 @@ def test_switching_machines_providers_and_subscriptions_restores_each_scopes_cho
             if provider == "pi-dev":
                 value["subscriptions"] = [{"id": name, "label": name, "available": True, "account_id": name} for name in ("a", "b")]
                 value["models"] = [{"id": "shared-model", "label": "Shared", "efforts": ["low", "high"], "subscription": name} for name in ("a", "b")]
-            runner.remember_choice(tmp_path, f"models-v4:{machine}:{provider}", value)
+            runner.remember_choice(tmp_path, f"models-v5:{machine}:{provider}", value)
     server = make_server("127.0.0.1", 0, runner.app, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -129,7 +145,7 @@ def test_switching_machines_providers_and_subscriptions_restores_each_scopes_cho
             fresh.locator("#provider").select_option("claude")
             expect(fresh.locator("#model")).to_have_value("claude-two")
             expect(fresh.locator("#effort")).to_have_value("low")
-            assert client.get("/api/fired").get_json()["actions"] == []
+            assert client.get("/api/fired").json["actions"] == []
             browser.close()
     finally:
         server.shutdown()

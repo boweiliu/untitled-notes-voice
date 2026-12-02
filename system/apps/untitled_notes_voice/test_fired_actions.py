@@ -18,20 +18,19 @@ def test_fire_preserves_text_until_chat_confirms_delivery(tmp_path: Path, monkey
 
     monkeypatch.setattr(runner.threading, "Thread", WaitingThread)
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "Market map", "body": "Original private prompt"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Market map", "body": "Original private prompt"}).json
     action = client.post("/api/fire", json={
         "draft_id": draft["id"],
         "destination": {"mode": "new", "machine": "local-machine", "machine_name": "This machine",
                         "provider": "claude", "model": "sonnet", "effort": "high", "chat_name": "Market map"},
-    }).get_json()
+    }).json
     assert action["state"] == "sending" and action["body"] == "Original private prompt"
-    assert client.get("/api/drafts").get_json()["drafts"] == []
-    assert client.get("/api/fired").get_json()["actions"][0]["body"] == "Original private prompt"
+    assert client.get("/api/drafts").json["drafts"] == []
+    assert client.get("/api/fired").json["actions"][0]["body"] == "Original private prompt"
 
-    def accepted(machine, method, path, payload: dict | None = None, timeout=45):
+    def accepted(machine, method, path, payload=None, timeout=45):
         if path == "/api/accounts":
             return 200, {"accounts": [{"id": "account-1", "harness": "claude"}]}
-        assert payload is not None
         assert payload["message"] == "Original private prompt"
         assert payload["labels"][runner.ACTION_LABEL] == action["id"]
         assert payload["model"] == {"model_id": "sonnet", "effort": "high", "fast": False}
@@ -39,7 +38,7 @@ def test_fire_preserves_text_until_chat_confirms_delivery(tmp_path: Path, monkey
 
     monkeypatch.setattr(runner, "chat_request", accepted)
     launched[0].target(*launched[0].args)
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
 
 
 def test_a_new_chat_on_a_provider_default_model_is_created_without_a_model_pick(tmp_path: Path, monkeypatch) -> None:
@@ -56,12 +55,12 @@ def test_a_new_chat_on_a_provider_default_model_is_created_without_a_model_pick(
 
     monkeypatch.setattr(runner.threading, "Thread", WaitingThread)
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "Agy note", "body": "Send to Agy"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Agy note", "body": "Send to Agy"}).json
     action = client.post("/api/fire", json={
         "draft_id": draft["id"],
-        "destination": {"mode": "new", "machine": "fresh", "machine_name": "example-machine", "provider": "agy",
+        "destination": {"mode": "new", "machine": "fresh", "machine_name": "fresh087", "provider": "agy",
                         "model": runner.PROVIDER_DEFAULT_MODEL, "effort": "", "chat_name": "Agy note"},
-    }).get_json()
+    }).json
     created = []
 
     def accepted(machine, method, path, payload=None, timeout=45):
@@ -75,7 +74,7 @@ def test_a_new_chat_on_a_provider_default_model_is_created_without_a_model_pick(
     assert len(created) == 1
     assert created[0]["account_id"] == "agy-account" and created[0]["message"] == "Send to Agy"
     assert "model" not in created[0]
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
 
 
 def test_uncertain_send_keeps_original_text_and_never_retries(tmp_path: Path, monkeypatch) -> None:
@@ -83,10 +82,10 @@ def test_uncertain_send_keeps_original_text_and_never_retries(tmp_path: Path, mo
     monkeypatch.setenv("MNGR_AGENT_ID", "local-machine")
     monkeypatch.setattr(runner.threading, "Thread", type("WaitingThread", (), {"__init__": lambda self, target, args, daemon: None, "start": lambda self: None}))
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "", "body": "Keep these exact words"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "", "body": "Keep these exact words"}).json
     action = client.post("/api/fire", json={
         "draft_id": draft["id"], "destination": {"mode": "follow-up", "chat_id": "chat-1"},
-    }).get_json()
+    }).json
     calls = []
 
     def timed_out(machine, method, path, payload=None, timeout=45):
@@ -95,7 +94,7 @@ def test_uncertain_send_keeps_original_text_and_never_retries(tmp_path: Path, mo
 
     monkeypatch.setattr(runner, "chat_request", timed_out)
     runner.deliver_action(action["id"])
-    [saved] = client.get("/api/fired").get_json()["actions"]
+    [saved] = client.get("/api/fired").json["actions"]
     assert saved["state"] == "checking" and saved["body"] == "Keep these exact words"
     assert calls == ["/api/chats/chat-1/message"]
 
@@ -104,18 +103,18 @@ def test_slow_send_checks_then_rejection_needs_attention(tmp_path: Path, monkeyp
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     monkeypatch.setattr(runner.threading, "Thread", type("WaitingThread", (), {"__init__": lambda self, target, args, daemon: None, "start": lambda self: None}))
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "Follow up", "body": "Keep the wording"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Follow up", "body": "Keep the wording"}).json
     action = client.post("/api/fire", json={
         "draft_id": draft["id"], "destination": {"mode": "follow-up", "chat_id": "chat-1"},
-    }).get_json()
+    }).json
     with sqlite3.connect(tmp_path / "drafts.sqlite3") as connection:
         connection.execute("UPDATE fired_actions SET updated_at = updated_at - 11 WHERE id = ?", (action["id"],))
-    [slow] = client.get("/api/fired").get_json()["actions"]
+    [slow] = client.get("/api/fired").json["actions"]
     assert slow["state"] == "checking" and slow["body"] == "Keep the wording"
 
     monkeypatch.setattr(runner, "chat_request", lambda *args, **kwargs: (409, {"detail": "Chat refused the message"}))
     runner.deliver_action(action["id"])
-    [rejected] = client.get("/api/fired").get_json()["actions"]
+    [rejected] = client.get("/api/fired").json["actions"]
     assert rejected["state"] == "attention"
     assert rejected["error"] == "Chat refused the message"
     assert rejected["body"] == "Keep the wording"
@@ -136,18 +135,18 @@ def test_follow_up_lists_and_delivers_to_the_selected_remote_machine(tmp_path: P
     monkeypatch.setattr(runner, "chat_request", remote)
     monkeypatch.setattr(runner, "chat_json", lambda path: {"chats": [{"chat_id": "local-1", "title": "Here"}]})
     client = runner.app.test_client()
-    assert client.get("/api/chat-names?machine=worker").get_json()["chats"] == [{"id": "w-1", "name": "Alpha"}, {"id": "w-2", "name": "Zeta"}]
-    assert client.get("/api/chat-names?machine=talker").get_json()["chats"] == [{"id": "local-1", "name": "Here"}]
-    assert client.get("/api/chat-names").get_json()["chats"] == [{"id": "local-1", "name": "Here"}]
+    assert client.get("/api/chat-names?machine=worker").json["chats"] == [{"id": "w-1", "name": "Alpha"}, {"id": "w-2", "name": "Zeta"}]
+    assert client.get("/api/chat-names?machine=talker").json["chats"] == [{"id": "local-1", "name": "Here"}]
+    assert client.get("/api/chat-names").json["chats"] == [{"id": "local-1", "name": "Here"}]
     assert calls == [("worker", "GET", "/api/chats", None)]
 
-    draft = client.post("/api/drafts", json={"title": "Ask worker", "body": "Please check the logs"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Ask worker", "body": "Please check the logs"}).json
     action = client.post("/api/fire", json={"draft_id": draft["id"], "destination": {
-        "mode": "follow-up", "machine": "worker", "machine_name": "Worker machine", "chat_id": "w-1", "chat_name": "Alpha",
-    }}).get_json()
+        "mode": "follow-up", "machine": "worker", "machine_name": "secondary-example", "chat_id": "w-1", "chat_name": "Alpha",
+    }}).json
     runner.deliver_action(action["id"])
     assert calls[-1] == ("worker", "POST", "/api/chats/w-1/message", {"message": "Please check the logs", "message_id": action["id"]})
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
 
 
 def test_remote_chat_list_failure_is_reported(tmp_path: Path, monkeypatch) -> None:
@@ -165,7 +164,7 @@ def test_remote_chat_list_failure_is_reported(tmp_path: Path, monkeypatch) -> No
 def test_follow_up_requires_a_chat(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(runner, "DATA_DIR", tmp_path)
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "", "body": "Text"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "", "body": "Text"}).json
     for destination in ({"mode": "follow-up", "chat_id": ""}, {"mode": "follow-up", "chat_id": "c", "machine": 3}):
         assert client.post("/api/fire", json={"draft_id": draft["id"], "destination": destination}).status_code == 400
 
@@ -173,10 +172,10 @@ def test_follow_up_requires_a_chat(tmp_path: Path, monkeypatch) -> None:
 def fire_new_chat(client, monkeypatch, title: str = "Studio check") -> dict:
     """A fired note whose delivery thread never runs, so a test sets the state it wants."""
     monkeypatch.setattr(runner.threading, "Thread", type("WaitingThread", (), {"__init__": lambda self, target, args, daemon: None, "start": lambda self: None}))
-    draft = client.post("/api/drafts", json={"title": title, "body": "Keep these exact words"}).get_json()
+    draft = client.post("/api/drafts", json={"title": title, "body": "Keep these exact words"}).json
     return client.post("/api/fire", json={"draft_id": draft["id"], "destination": {
         "mode": "new", "machine": "worker", "machine_name": "secondary-example", "provider": "claude", "model": "sonnet", "chat_name": title,
-    }}).get_json()
+    }}).json
 
 
 def age_action(tmp_path: Path, action_id: str, seconds: float, state: str = "checking", error: str = "") -> sqlite3.Row:
@@ -199,11 +198,11 @@ def test_a_chat_that_exists_but_is_not_running_still_lands_after_the_wait(tmp_pa
     monkeypatch.setattr(runner, "chat_request", lambda *args, **kwargs: (200, stopped))
 
     runner.reconcile_action(age_action(tmp_path, action["id"], 60))
-    [waiting] = client.get("/api/fired").get_json()["actions"]
+    [waiting] = client.get("/api/fired").json["actions"]
     assert waiting["state"] == "checking"
 
     runner.reconcile_action(age_action(tmp_path, action["id"], runner.CONFIRM_SECONDS))
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
     with sqlite3.connect(tmp_path / "drafts.sqlite3") as connection:
         assert connection.execute("SELECT state, chat_id FROM fired_actions").fetchall() == [("landed", "agent-1")]
 
@@ -218,10 +217,10 @@ def test_an_unreachable_machine_ends_in_attention_with_the_reason(tmp_path: Path
 
     monkeypatch.setattr(runner, "chat_request", unreachable)
     runner.reconcile_action(age_action(tmp_path, action["id"], 60, error="Selected machine did not respond"))
-    assert client.get("/api/fired").get_json()["actions"][0]["state"] == "checking"
+    assert client.get("/api/fired").json["actions"][0]["state"] == "checking"
 
     runner.reconcile_action(age_action(tmp_path, action["id"], runner.CONFIRM_SECONDS, error="Selected machine did not respond"))
-    [stuck] = client.get("/api/fired").get_json()["actions"]
+    [stuck] = client.get("/api/fired").json["actions"]
     assert stuck["state"] == "attention"
     assert stuck["error"].startswith("Delivery could not be confirmed.")
     assert stuck["error"].endswith("Last problem: Selected machine did not respond")
@@ -239,13 +238,13 @@ def test_a_stuck_send_can_be_dismissed_and_stays_dismissed(tmp_path: Path, monke
     assert client.delete("/api/fired/no-such-send").status_code == 404
 
     age_action(tmp_path, action["id"], 30, state="attention", error="Delivery could not be confirmed.")
-    assert client.delete(f"/api/fired/{action['id']}").get_json() == {"dismissed": action["id"]}
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.delete(f"/api/fired/{action['id']}").json == {"dismissed": action["id"]}
+    assert client.get("/api/fired").json["actions"] == []
     assert client.delete(f"/api/fired/{action['id']}").status_code == 404
 
     # A delivery that answers late does not bring it back, and the record is kept.
     runner.set_action(action["id"], "attention", error="late")
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
     with sqlite3.connect(tmp_path / "drafts.sqlite3") as connection:
         assert connection.execute("SELECT state, body FROM fired_actions").fetchall() == [("dismissed", "Keep these exact words")]
 
@@ -253,33 +252,33 @@ def test_a_stuck_send_can_be_dismissed_and_stays_dismissed(tmp_path: Path, monke
 
 
 
-def test_resend_is_fresh_preserves_original_and_prevents_duplicate_clicks(tmp_path, monkeypatch) -> None:
+def test_resend_is_fresh_preserves_original_and_prevents_duplicate_clicks(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "deliver_action", lambda action_id: None)
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "A failed note", "body": "Exact words\nSecond line"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "A failed note", "body": "Exact words\nSecond line"}).json
     destination = {"mode": "follow-up", "machine": "worker", "chat_id": "target"}
-    original = client.post("/api/fire", json={"draft_id": draft["id"], "destination": destination}).get_json()
+    original = client.post("/api/fire", json={"draft_id": draft["id"], "destination": destination}).json
     runner.set_action(original["id"], "attention", error="Refused")
-    retry = client.post(f"/api/fired/{original['id']}/resend").get_json()
+    retry = client.post(f"/api/fired/{original['id']}/resend").json
     assert retry["id"] != original["id"]
     assert retry["retry_of"] == retry["retry_root_id"] == original["id"]
     assert retry["body"] == original["body"] and retry["destination"] == destination
     assert retry["state"] == "sending" and retry["chat_id"] == retry["error"] == ""
-    assert client.post(f"/api/fired/{original['id']}/resend").get_json()["id"] == retry["id"]
-    assert len(client.get("/api/fired").get_json()["actions"]) == 2
+    assert client.post(f"/api/fired/{original['id']}/resend").json["id"] == retry["id"]
+    assert len(client.get("/api/fired").json["actions"]) == 2
     runner.set_action(retry["id"], "attention", error="Still refused")
-    saved = {a["id"]: a for a in client.get("/api/fired").get_json()["actions"]}
+    saved = {a["id"]: a for a in client.get("/api/fired").json["actions"]}
     assert saved[original["id"]]["error"] == "Refused"
     assert saved[original["id"]]["state"] == "attention"
-    next_retry = client.post(f"/api/fired/{retry['id']}/resend").get_json()
+    next_retry = client.post(f"/api/fired/{retry['id']}/resend").json
     assert next_retry["id"] not in saved
     assert next_retry["retry_of"] == retry["id"]
     assert next_retry["retry_root_id"] == original["id"]
     runner.set_action(next_retry["id"], "landed", chat_id="target")
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
     # A late answer from an older delivery cannot bring it back into the outbox.
     runner.set_action(retry["id"], "checking", error="Late timeout")
-    assert client.get("/api/fired").get_json()["actions"] == []
+    assert client.get("/api/fired").json["actions"] == []
     with runner.database() as connection:
         rows = connection.execute("SELECT * FROM fired_actions").fetchall()
     assert len(rows) == 3
@@ -287,22 +286,22 @@ def test_resend_is_fresh_preserves_original_and_prevents_duplicate_clicks(tmp_pa
     assert {row["state"] for row in rows} == {"landed", "superseded"}
 
 
-def test_resend_uses_normal_delivery_with_fresh_identity(tmp_path, monkeypatch) -> None:
+def test_resend_uses_normal_delivery_with_fresh_identity(tmp_path, monkeypatch):
     deliver = runner.deliver_action
     queued = []
     monkeypatch.setattr(runner, "deliver_action", queued.append)
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "New chat", "body": "Unchanged prompt"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "New chat", "body": "Unchanged prompt"}).json
     original = client.post("/api/fire", json={"draft_id": draft["id"], "destination": {
         "mode": "new", "machine": "worker", "provider": "claude", "model": "sonnet", "effort": "high",
-    }}).get_json()
+    }}).json
     assert client.post(f"/api/fired/{original['id']}/resend").status_code == 409
     runner.set_action(original["id"], "attention", chat_id="old-chat", error="Failed")
-    retry = client.post(f"/api/fired/{original['id']}/resend").get_json()
+    retry = client.post(f"/api/fired/{original['id']}/resend").json
     assert retry["chat_id"] == ""
     assert retry["id"] != original["id"] and retry["retry_of"] == original["id"]
     runner.set_action(retry["id"], "checking", error="Response lost")
-    assert len(client.get("/api/fired").get_json()["actions"]) == 2
+    assert len(client.get("/api/fired").json["actions"]) == 2
     calls = []
     def accepted(machine, method, path, payload=None, timeout=45):
         calls.append((machine, method, path, payload))

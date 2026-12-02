@@ -1,17 +1,16 @@
 """pi-dev's subscriptions: which pi account a new chat runs on, and the models each one offers.
 
 On the chat app, a pi account holds one provider's credential (its ``auth.json``). The notes app
-calls that account a subscription and always offers the three below, in this order, whether or not
+calls that account a subscription and always offers the four below, in this order, whether or not
 the machine has them yet (one not set up is shown as not connected). OpenCode is one slot for
 either of its plans: Zen (pay per use, provider ``opencode``) or Go (the subscription, ``opencode-go``). Any other pi account on the
 machine (an OpenRouter key, say) is offered after them under its own name.
 
-Claude runs through the Claude Code add-on for pi (``claude-code/...`` models, set up by
-``deploy/pi_subscriptions/setup_pi_subscriptions.py``), so its turns count against the Claude plan
-rather than API billing. The "Claude subscription (shared)" account (``meridian/...`` models, set up by
-the same script's ``claude-shared``) runs the same Claude login through one shared bridge for the
+Claude runs through the Claude Code add-on for pi (``claude-code/...`` models), so its turns count against the Claude plan
+rather than API billing. The "Claude subscription (shared)" account (``meridian/...`` models)
+runs the same Claude login through one shared bridge for the
 whole machine, which keeps no Claude process alive between model steps; it is offered under its own
-name after the three. Codex is pi's ChatGPT models (``openai-codex/...``) on a Codex CLI login the
+name after the named subscriptions. The private setup scripts for those add-ons are not part of this copy. Codex is pi's ChatGPT models (``openai-codex/...``) on a Codex CLI login the
 machine already has (``codex-subscription-login.ts``), or on pi's own ChatGPT sign-in; OpenCode is a
 key pasted into the chat app.
 """
@@ -23,6 +22,7 @@ SUBSCRIPTIONS = (
     {"id": "opencode", "label": "OpenCode", "providers": ("opencode", "opencode-go")},
     {"id": "claude", "label": "Claude", "providers": ("claude-code",)},
     {"id": "codex", "label": "Codex (ChatGPT)", "providers": ("openai-codex",)},
+    {"id": "cursor", "label": "Cursor", "providers": ("cursor",)},
 )
 NOT_CONNECTED = "Not set up on this machine"
 # An OpenCode account is named for the plan its key is on.
@@ -35,6 +35,7 @@ HIDDEN_MODELS = {("claude-code", "default")}
 # Providers whose models are Claude's own: the Claude Code add-on and the shared bridge (Meridian).
 CLAUDE_PROVIDERS = ("claude-code", "meridian")
 # Claude Code's own model picker order: families most capable first, newest version first within one.
+# Only the newest version of each family is offered (see ``newest_claude_only``).
 CLAUDE_FAMILY_ORDER = ("fable", "opus", "sonnet", "haiku")
 # OpenRouter offers several hundred models; its subscription lists only these modern coding
 # models, in this order (picked 2026-11-04 from pi's OpenRouter catalog and public coding scores).
@@ -55,6 +56,11 @@ OPENROUTER_MODELS = (
     "minimax/minimax-m3",
 )
 CLAUDE_ID = re.compile(r"^claude-(?P<family>[a-z]+)-(?P<major>\d+)(?:-(?P<minor>\d))?(?:-\d{8})?$")
+# A word Cursor stamps on a model's name for the effort it was listed at. The effort dropdown
+# carries that choice, so the name shown beside it does not.
+CURSOR_EFFORT_WORD = re.compile(r"\b(?:Minimal|Low|Medium|High)\b")
+# The model dropdown offers these two. Cursor lists many more (Max, 500K, other families).
+CURSOR_MODELS = ("grok-4.7", "grok-4.7-fast")
 
 
 def supported_thinking_levels(model: dict) -> list[str]:
@@ -99,6 +105,71 @@ def claude_order(model: dict) -> tuple:
     return (rank, -int(match["major"]), -int(match["minor"] or 0))
 
 
+def newest_claude_only(models: list[dict]) -> list[dict]:
+    """The list with each Claude family cut to its newest version (Opus 5.5, not Opus 4.8 as well).
+
+    ``models`` are the picker's rows (``id`` is pi's ``provider/model`` tag). A family is counted
+    within one subscription and provider, so each Claude account keeps its own newest Fable, Opus,
+    Sonnet and Haiku. A model that is not one of Claude's own, or whose id has no version to compare,
+    stays; so does the order of what is kept.
+    """
+    newest: dict[tuple[str, str, str], tuple[int, int]] = {}
+    for model in models:
+        provider, _, model_id = str(model.get("id")).partition("/")
+        match = CLAUDE_ID.match(model_id) if provider in CLAUDE_PROVIDERS else None
+        if match:
+            key = (str(model.get("subscription")), provider, match["family"])
+            version = (int(match["major"]), int(match["minor"] or 0))
+            newest[key] = max(newest.get(key, version), version)
+    kept: list[dict] = []
+    taken: set[tuple[str, str, str]] = set()
+    for model in models:
+        provider, _, model_id = str(model.get("id")).partition("/")
+        match = CLAUDE_ID.match(model_id) if provider in CLAUDE_PROVIDERS else None
+        if match:
+            key = (str(model.get("subscription")), provider, match["family"])
+            # A dated copy of the newest version is the same model: the first one listed is kept.
+            if (int(match["major"]), int(match["minor"] or 0)) != newest[key] or key in taken:
+                continue
+            taken.add(key)
+        kept.append(model)
+    return kept
+
+
+def cursor_label(name: str) -> str:
+    """A Cursor model's name without the effort Cursor baked into the list ("Grok 4.7 Medium Fast"
+    is "Grok 4.7 Fast"; the effort is chosen separately)."""
+    cleaned = CURSOR_EFFORT_WORD.sub(" ", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,)])", r"\1", cleaned)
+    cleaned = re.sub(r"\(\s+", "(", cleaned)
+    return cleaned or name
+
+
+def cursor_models(answer: dict) -> list[dict]:
+    """One Cursor account's models, as the model dropdown shows them.
+
+    ``answer`` is what ``pi_remote.py`` reported. Each id is pi's ``cursor/<model>`` tag. Only
+    Grok 4.7 and Grok 4.7 Fast are offered; the other variants Cursor lists are left out. A
+    ``cursor-`` copy of an id that is also listed on its own is the same model and is left out.
+    """
+    raw = [model for model in answer.get("models") or [] if model.get("provider") == "cursor" and model.get("id")]
+    ids = {str(model.get("id")) for model in raw}
+    by_id = {}
+    for model in raw:
+        model_id = str(model.get("id"))
+        if model_id.startswith("cursor-") and model_id.removeprefix("cursor-") in ids:
+            continue
+        if model_id not in CURSOR_MODELS:
+            continue
+        by_id[model_id] = {
+            "id": f"cursor/{model_id}",
+            "label": cursor_label(str(model.get("name") or model_id)),
+            "efforts": supported_thinking_levels(model),
+        }
+    return [by_id[model_id] for model_id in CURSOR_MODELS if model_id in by_id]
+
+
 def account_label(account: dict) -> str:
     label = str(account.get("label") or account.get("name") or account.get("id") or "pi account")
     return label.removesuffix(" (Pi)")
@@ -117,13 +188,25 @@ def build_choices(pi_accounts: list[dict], answers: dict[str, dict]) -> dict:
     for account in pi_accounts:
         answer = answers.get(account["id"]) or {}
         providers = [str(item) for item in answer.get("providers") or []]
+        if answer.get("skipped"):
+            continue
         family = next((item for item in SUBSCRIPTIONS if set(item["providers"]) & set(providers)), None)
         if family is not None and family["id"] not in taken:
             held = next((PROVIDER_LABELS[item] for item in providers if item in PROVIDER_LABELS), "")
-            subscription_id, label = str(family["id"]), held or str(family["label"])
+            subscription_id, label = family["id"], held or family["label"]
         else:
             subscription_id, label = f"account:{account['id']}", account_label(account)
         taken.add(subscription_id)
+        if "cursor" in providers:
+            rows = cursor_models(answer)
+            subscriptions.append({
+                "id": subscription_id, "label": label, "account_id": account["id"],
+                "available": bool(rows),
+                "detail": "" if rows else (answer.get("detail") or "No models on this account"),
+            })
+            for row in rows:
+                models.append({**row, "subscription": subscription_id})
+            continue
         offered = [
             model for model in answer.get("models") or []
             # One provider per account folder: a provider the account does not hold (one signed in
@@ -153,4 +236,4 @@ def build_choices(pi_accounts: list[dict], answers: dict[str, dict]) -> dict:
     ]
     order = {item["id"]: index for index, item in enumerate(SUBSCRIPTIONS)}
     subscriptions = sorted(subscriptions + missing, key=lambda item: order.get(item["id"], len(order)))
-    return {"subscriptions": subscriptions, "models": models}
+    return {"subscriptions": subscriptions, "models": newest_claude_only(models)}

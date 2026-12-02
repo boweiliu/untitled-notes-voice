@@ -11,8 +11,8 @@ from werkzeug.serving import make_server
 from prompt_notes import runner
 
 FORTRESS = "/opt/fortress/tilion-fortress/tilion"
-STUCK_ID = "00000000-0000-4000-8000-000000000001"
-LOST_ID = "00000000-0000-4000-8000-000000000002"
+STUCK_ID = "dd5bf918-d13c-47c8-8bbf-6f78bf6e7bb1"
+LOST_ID = "bfc235fe-4693-429d-9c26-8325a80951e4"
 
 
 def seed(data_dir):
@@ -20,8 +20,8 @@ def seed(data_dir):
                               "provider": "claude", "model": "sonnet", "effort": "high"})
     now = time.time()
     rows = [
-        (STUCK_ID, "Sample delivery", "checking", "Selected machine did not respond", now - 1800),
-        (LOST_ID, "Sample advice", "attention", "Delivery could not be confirmed. Your text is safe here.", now - 2400),
+        (STUCK_ID, "Studio check", "checking", "Selected machine did not respond", now - 1800),
+        (LOST_ID, "Advice for Gabe", "attention", "Delivery could not be confirmed. Your text is safe here.", now - 2400),
     ]
     with runner.database() as connection:
         for action_id, title, state, error, created in rows:
@@ -59,7 +59,7 @@ def open_page(playwright, server, **context):
 
 
 @pytest.mark.browser
-def test_hover_explains_icons_and_a_sent_note_shows_its_id(served) -> None:
+def test_hover_explains_icons_and_a_sent_note_shows_its_id(served):
     server, data_dir = served
     with sync_playwright() as playwright:
         browser, page, errors = open_page(playwright, server, viewport={"width": 1100, "height": 800})
@@ -108,7 +108,7 @@ def test_hover_explains_icons_and_a_sent_note_shows_its_id(served) -> None:
 
 
 @pytest.mark.browser
-def test_stuck_sends_can_be_removed_from_the_list_and_from_their_page(served) -> None:
+def test_stuck_sends_can_be_removed_from_the_list_and_from_their_page(served):
     server, data_dir = served
     with sync_playwright() as playwright:
         browser, page, errors = open_page(playwright, server, viewport={"width": 1100, "height": 800})
@@ -117,7 +117,7 @@ def test_stuck_sends_can_be_removed_from_the_list_and_from_their_page(served) ->
         entries = page.locator("#draft-list .draft-entry")
         expect(entries).to_have_count(2)
 
-        page.get_by_role("button", name="Remove Sample delivery from Fired").click()
+        page.get_by_role("button", name="Remove Studio check from Fired").click()
         expect(entries).to_have_count(1)
         assert states(data_dir)[STUCK_ID] == "dismissed"
 
@@ -132,7 +132,7 @@ def test_stuck_sends_can_be_removed_from_the_list_and_from_their_page(served) ->
 
 
 @pytest.mark.browser
-def test_phone_spells_out_what_icons_mean_and_press_and_hold_explains_the_rest(served) -> None:
+def test_phone_spells_out_what_icons_mean_and_press_and_hold_explains_the_rest(served):
     server, data_dir = served
     with sync_playwright() as playwright:
         browser, page, errors = open_page(playwright, server, viewport={"width": 390, "height": 800}, is_mobile=True, has_touch=True)
@@ -162,7 +162,7 @@ def test_phone_spells_out_what_icons_mean_and_press_and_hold_explains_the_rest(s
 
 @pytest.mark.browser
 @pytest.mark.parametrize("width", [390, 1100])
-def test_resend_keeps_original_until_fresh_attempt_is_confirmed(served, monkeypatch, width) -> None:
+def test_resend_keeps_original_until_fresh_attempt_is_confirmed(served, monkeypatch, width):
     server, data_dir = served
     monkeypatch.setattr(runner, "deliver_action", lambda action_id: None)
     with sync_playwright() as playwright:

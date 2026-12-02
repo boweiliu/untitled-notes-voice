@@ -57,6 +57,10 @@ node --test system/apps/untitled_notes_voice/src/prompt_notes/assets/voice_sessi
 Browser tests use Fortress and disposable draft data. Real-model checks marked
 `voice_model` require model downloads and roughly 2 GB of browser memory.
 
+## New in v6
+
+Cursor is one of the Pi subscriptions, beside OpenCode, Claude, and Codex. Its model list is Grok 4.7 and Grok 4.7 Fast, and effort is chosen separately. A machine without Cursor's Pi add-on shows that subscription as not set up, and a send does not use a different Pi account. Notes can carry file attachments through to the chat.
+
 ## New in v5
 
 Provider and subscription choices now include pi accounts (Claude, Codex/ChatGPT,

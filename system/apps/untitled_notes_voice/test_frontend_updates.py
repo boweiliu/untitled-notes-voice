@@ -10,34 +10,34 @@ from werkzeug.serving import make_server
 from prompt_notes import runner
 
 
-def test_frontend_identity_tracks_content_and_is_never_cached(tmp_path, monkeypatch) -> None:
+def test_frontend_identity_tracks_content_and_is_never_cached(tmp_path, monkeypatch):
     assets = tmp_path / "assets"
     shutil.copytree(runner.FRONTEND_DIR, assets)
     monkeypatch.setattr(runner, "FRONTEND_DIR", assets)
     client = runner.app.test_client()
     response = client.get("/api/frontend-version")
-    version = response.get_json()["version"]
+    version = response.json["version"]
     assert re.fullmatch(r"[a-f0-9]{64}", version)
     assert response.headers["Cache-Control"] == "no-store"
     page = client.get("/")
     assert page.headers["Cache-Control"] == "no-store"
     assert f"const loadedFrontendVersion = '{version}'" in page.text
     assert f'/voice/voice_capture.js?v={version}' in page.text
-    assert client.get("/api/frontend-version").get_json()["version"] == version
+    assert client.get("/api/frontend-version").json["version"] == version
     for name in ("app.html", "voice_capture.js", "new.css", "pwa/icon.svg"):
         path = assets / name
         path.write_bytes((path.read_bytes() if path.exists() else b"") + b"\n/* update */")
-        changed = client.get("/api/frontend-version").get_json()["version"]
+        changed = client.get("/api/frontend-version").json["version"]
         assert changed != version, name
         version = changed
     # Changes to tests and user records do not tell clients to refresh.
     (assets / "ignored.test.mjs").write_text("changed")
     (tmp_path / "draft.txt").write_text("new note")
-    assert client.get("/api/frontend-version").get_json()["version"] == version
+    assert client.get("/api/frontend-version").json["version"] == version
 
 
 @pytest.mark.browser
-def test_every_client_gets_persistent_notice_and_refresh_preserves_text(tmp_path, monkeypatch) -> None:
+def test_every_client_gets_persistent_notice_and_refresh_preserves_text(tmp_path, monkeypatch):
     assets = tmp_path / "assets"
     shutil.copytree(runner.FRONTEND_DIR, assets)
     monkeypatch.setattr(runner, "FRONTEND_DIR", assets)
@@ -67,8 +67,7 @@ def test_every_client_gets_persistent_notice_and_refresh_preserves_text(tmp_path
                 expect(page.locator("#update-notice")).to_be_visible(timeout=15000)
             phone = pages[1]
             assert phone.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            refresh_box = phone.locator("#refresh-app").bounding_box()
-            assert refresh_box is not None and refresh_box["height"] >= 44
+            assert phone.locator("#refresh-app").bounding_box()["height"] >= 44
             phone.get_by_label("Draft title", exact=True).fill("Keep this title")
             phone.get_by_label("Draft text", exact=True).fill("Unsaved words survive refresh")
             phone.route("**/api/drafts", lambda route: route.abort() if route.request.method == "POST" else route.continue_())

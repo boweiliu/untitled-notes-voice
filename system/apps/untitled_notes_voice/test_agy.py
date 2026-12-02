@@ -1,6 +1,4 @@
 """Agy's model list, the plan for reaching a model in its terminal picker, and the note's delivery to it."""
-from typing import Any
-
 import json
 import stat
 import sys
@@ -68,7 +66,7 @@ def test_a_chosen_model_and_effort_is_looked_up_as_one_agy_row(model: str, effor
     assert (row["id"] if row else None) == expected
 
 
-# A stand-in for tmux that behaves like Agy's picker as seen on an example destination (agy 1.4.x): `/model` opens it,
+# A stand-in for tmux that behaves like Agy's picker as seen on fresh087 (agy 1.4.x): `/model` opens it,
 # typing searches, Left/Right move an effort slider that stops at its ends, Enter prints "Model set to".
 FAKE_TMUX = textwrap.dedent('''
     #!{python}
@@ -167,9 +165,9 @@ class Machine:
         self.swap_works, self.create_status = swap_works, create_status
         self.action_id = ""
         self.model = already_on_model
-        # Newer Agy (1.4.12 on an example destination): the chat app reports "Gemini 3.8 Flash" and effort "high" apart.
+        # Newer Agy (1.4.12 on fresh087): the chat app reports "Gemini 3.8 Flash" and effort "high" apart.
         self.split_effort = split_effort
-        self.requests: list[tuple[str, str, Any]] = []
+        self.requests: list[tuple[str, str, object]] = []
         self.swaps: list[dict] = []
 
     def chat_request(self, machine, method, path, payload=None, timeout=45):
@@ -213,10 +211,10 @@ def fire(client, monkeypatch, machine: Machine, model: str, effort: str = "") ->
             launched.append(self)
 
     monkeypatch.setattr(runner.threading, "Thread", WaitingThread)
-    draft = client.post("/api/drafts", json={"title": "Agy note", "body": "Send to Agy"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Agy note", "body": "Send to Agy"}).json
     action = client.post("/api/fire", json={"draft_id": draft["id"], "destination": {
-        "mode": "new", "machine": "fresh", "machine_name": "an example destination", "provider": "agy", "model": model,
-        "model_label": "Claude Opus 5.5", "effort": effort, "chat_name": "Agy note"}}).get_json()
+        "mode": "new", "machine": "fresh", "machine_name": "fresh087", "provider": "agy", "model": model,
+        "model_label": "Claude Opus 5.5", "effort": effort, "chat_name": "Agy note"}}).json
     machine.action_id = action["id"]
     monkeypatch.setattr(runner, "chat_request", machine.chat_request)
     monkeypatch.setattr(runner, "agy_remote", machine.agy_remote)
@@ -226,7 +224,7 @@ def fire(client, monkeypatch, machine: Machine, model: str, effort: str = "") ->
 
 
 def state_of(client, action: dict) -> dict:
-    sent = {item["id"]: item for item in client.get("/api/fired").get_json()["actions"]}
+    sent = {item["id"]: item for item in client.get("/api/fired").json["actions"]}
     return sent.get(action["id"], {"state": "landed"})
 
 
@@ -303,12 +301,13 @@ def test_a_slow_create_is_waited_for_then_carries_on(monkeypatch) -> None:
     assert state_of(client, action)["state"] == "landed" and len(machine.swaps) == 1
 
 
-def test_the_models_on_offer_are_the_default_then_what_agy_lists_on_that_machine(monkeypatch) -> None:
+@pytest.mark.parametrize("switch_mode", ["read_only", "eager_then_reconcile"])
+def test_the_models_on_offer_are_what_agy_lists_then_the_default(monkeypatch, switch_mode) -> None:
     monkeypatch.setenv("MNGR_AGENT_ID", "local")
 
     def remote(machine, method, path, payload=None, timeout=45):
         if path == "/api/harnesses":
-            return 200, {"antigravity": {"switch_mode": "read_only", "options": []}}
+            return 200, {"antigravity": {"switch_mode": switch_mode, "options": []}}
         assert path == "/api/accounts"
         return 200, {"accounts": [{"id": "agy-account", "harness": "antigravity", "provider": "Google"}]}
 
@@ -323,15 +322,35 @@ def test_the_models_on_offer_are_the_default_then_what_agy_lists_on_that_machine
     monkeypatch.setattr(runner, "chat_request", remote)
     monkeypatch.setattr(runner, "agy_remote", models_on_machine)
     client = runner.app.test_client()
-    response = client.get("/api/chat-models/agy?machine=fresh&fresh=1").get_json()
+    response = client.get("/api/chat-models/agy?machine=fresh&fresh=1").json
     assert response["available"] is True
     assert response["models"] == [
-        {"id": runner.PROVIDER_DEFAULT_MODEL, "label": "Agy's own default model", "efforts": []},
         *agy_models.model_choices(ROWS),
+        {"id": runner.PROVIDER_DEFAULT_MODEL, "label": "Agy's own default model", "efforts": []},
     ]
-    assert response["models"][2] == {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "efforts": ["low", "medium", "high"]}
+    assert response["models"][1] == {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "efforts": ["low", "medium", "high"]}
 
     # If the machine cannot say what Agy lists, the default is still there to send to.
     answers[0] = OSError("Selected machine did not respond")
-    response = client.get("/api/chat-models/agy?machine=fresh&fresh=1").get_json()
+    response = client.get("/api/chat-models/agy?machine=fresh&fresh=1").json
     assert [model["id"] for model in response["models"]] == [runner.PROVIDER_DEFAULT_MODEL]
+
+
+def test_preferred_gemini_models_lead_the_picker_in_requested_order():
+    rows = agy_models.parse_models("\n".join(
+        f"{model}-high\t{label} (High)" for model, label in [
+            ("gemini-4-argon", "Gemini 4 Argon"),
+            ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ]))
+    assert [m["id"] for m in agy_models.model_choices(rows)] == [
+        "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-argon"]
+
+
+def test_orchestrator_names_are_not_effort_levels():
+    row = {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"}
+    assert agy_models.model_choices([row]) == [{**row, "efforts": []}]
+    assert agy_models.swap_plan(row["label"], [row]) == {
+        "search": "Orchestrator (Neon)", "levels": 1, "effort_index": 0}

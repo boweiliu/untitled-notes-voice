@@ -1,17 +1,14 @@
 """A machine that follows another machine's notes (secondary-example follows primary-example) is a view-only copy."""
-import threading
-from playwright.sync_api import expect, sync_playwright
-from werkzeug.serving import make_server
-import importlib.util
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
-
+from playwright.sync_api import expect, sync_playwright
+from werkzeug.serving import make_server
 from prompt_notes import runner
 
-DEPLOY = Path(__file__).parent / "deploy"
 
 
 
@@ -22,10 +19,10 @@ def make_copy(data_dir: Path, url: str = "https://notes.example.test/") -> None:
 
 def test_a_copy_shows_its_notes_but_refuses_every_change(tmp_path: Path) -> None:
     client = runner.app.test_client()
-    draft = client.post("/api/drafts", json={"title": "Real note", "body": "Keep me"}).get_json()
+    draft = client.post("/api/drafts", json={"title": "Real note", "body": "Keep me"}).json
     make_copy(tmp_path)
 
-    assert [d["body"] for d in client.get("/api/drafts").get_json()["drafts"]] == ["Keep me"]
+    assert [d["body"] for d in client.get("/api/drafts").json["drafts"]] == ["Keep me"]
     assert client.get("/api/fired").status_code == 200
     attempts = [
         client.post("/api/drafts", json={"body": "New"}),
@@ -37,8 +34,8 @@ def test_a_copy_shows_its_notes_but_refuses_every_change(tmp_path: Path) -> None
     ]
     for response in attempts:
         assert response.status_code == 409
-        assert "view-only copy of the notes on primary-example" in response.get_json()["description"]
-    [kept] = client.get("/api/drafts").get_json()["drafts"]
+        assert "view-only copy of the notes on primary-example" in response.json["description"]
+    [kept] = client.get("/api/drafts").json["drafts"]
     assert (kept["id"], kept["body"]) == (draft["id"], "Keep me")
 
 
@@ -46,7 +43,7 @@ def test_an_unreadable_copy_marker_still_refuses_changes(tmp_path: Path) -> None
     (tmp_path / "mirror.json").write_text("{not json")
     response = runner.app.test_client().post("/api/drafts", json={"body": "New"})
     assert response.status_code == 409
-    assert "the main machine" in response.get_json()["description"]
+    assert "the main machine" in response.json["description"]
 
 
 def test_the_page_says_it_is_a_copy_and_links_to_the_real_notes(tmp_path: Path) -> None:
@@ -91,7 +88,6 @@ def test_a_copy_never_checks_on_sends(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.browser
 def test_a_copy_in_a_real_browser_reads_but_offers_no_writing_or_sending(tmp_path: Path) -> None:
-
 
     with runner.database() as connection:
         connection.execute(

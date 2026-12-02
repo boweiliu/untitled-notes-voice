@@ -17,7 +17,7 @@
     .mirror-notice a { min-height: 44px; display: inline-flex; align-items: center; color: #435f47; font-weight: 650; }
     /* A view-only copy (the notes live on another machine) offers nothing that writes or sends. */
     body.mirror .new-draft-button, body.mirror .trash-button, body.mirror #continue-button, body.mirror #voice-button,
-    body.mirror #resend-button, body.mirror #remove-fired-button, body.mirror #save-indicator { display: none !important; }
+    body.mirror #resend-button, body.mirror #remove-fired-button, body.mirror #save-indicator, body.mirror #attach-button { display: none !important; }
     .update-notice button { min-height: 44px; border: 1px solid #b7c4b6; border-radius: 4px; padding: 8px 12px; color: #344b37; background: #faf9f5; }
     .app { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; padding: 27px clamp(24px, 5vw, 42px) 0; }
     .view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
@@ -30,6 +30,24 @@
     .icon-button:hover { color: #344b37; }
     .icon-button svg { display: block; width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }
     #draft-text { flex: 1; width: 100%; min-height: 240px; margin-top: 34px; border: 0; padding: 0; resize: none; outline: none; background: transparent; color: #343a33; font-family: Georgia, 'Iowan Old Style', serif; font-size: clamp(19px, 2.6vw, 22px); line-height: 1.62; letter-spacing: -.016em; }
+    /* Files dropped on a note: one chip each, between the text and the controls. */
+    .attachments { display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 10px 0 0; }
+    .attachment { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 44px; border: 1px solid #e4e8df; border-radius: 4px; padding: 0 0 0 12px; background: #f5f4ee; color: #556154; font-size: 13px; }
+    .attachment-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; text-decoration: none; }
+    a.attachment-name:hover { color: #233b27; text-decoration: underline; }
+    .attachment-size, .attachment-note { flex: none; color: #9aa596; font-size: 11px; }
+    .attachment.saving { color: #9a8240; }
+    .attachment.failed { border-color: #dcbab5; background: #faf1ef; color: #9a5a54; }
+    .attachment.failed { padding-top: 4px; padding-bottom: 4px; }
+    .attachment.failed .attachment-name { flex: none; max-width: 45%; }
+    .attachment.failed .attachment-note { flex: 1 1 auto; min-width: 0; color: #9a5a54; white-space: normal; }
+    .attachment:not(:has(button)) { padding-right: 12px; }
+    .attachment-remove { display: inline-grid; place-items: center; width: 44px; height: 44px; flex: none; border: 0; padding: 0; background: transparent; color: #8b9c8a; }
+    .attachment-remove:hover { color: #aa625b; }
+    .attachment-remove svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+    /* A file being dragged over the note: the whole note is the place to drop it. */
+    #editor-view.dropping { outline: 2px dashed #9bb09b; outline-offset: 6px; border-radius: 4px; }
+    #editor-view.dropping #draft-text { background: #f2f4ec; }
     .editor-footer { display: flex; align-items: center; justify-content: space-between; min-height: 44px; border-top: 1px solid #e5e8e0; }
     /* The controls at the bottom of each view stay pinned to the visible bottom edge (above the
        browser's toolbar and the keyboard) however long the text above them grows. */
@@ -165,6 +183,7 @@
       </header>
       <div class="fired-info" id="fired-info" hidden></div>
       <textarea id="draft-text" aria-label="Draft text" spellcheck="true"></textarea>
+      <div class="attachments" id="attachments" role="list" aria-label="Attached files" hidden></div>
       <div class="editor-bottom">
       <div class="voice-menu" id="voice-menu" role="menu" aria-label="Speech model" hidden></div>
       <p class="voice-caption" id="voice-caption" aria-live="polite"></p>
@@ -173,6 +192,8 @@
         <span class="save-indicator" id="save-indicator" aria-live="polite" aria-label=""><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.8L16 9"/></svg></span>
         <span class="fired-status readonly-indicator" id="readonly-status" role="img" hidden></span>
         <div class="footer-actions">
+          <input type="file" id="attach-input" multiple hidden>
+          <button class="icon-button" id="attach-button" type="button" aria-label="Attach files" data-tip="Attach files" data-tip-more="Add files to this note. You can also drop them on the note or paste them. They are kept here until the chat has them."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11.5-8.2 8.2a5 5 0 0 1-7-7l8.8-8.8a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg></button>
           <button class="icon-button voice-button" id="voice-button" type="button" aria-label="Start dictation" aria-pressed="false" aria-haspopup="menu" data-tip="Dictate" data-tip-more="Tap to start talking. Right-click or hold to pick a speech model." data-tip-hold="own"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/></svg></button>
           <button class="icon-button" id="continue-button" type="button" aria-label="Continue" data-tip="Continue" data-tip-more="Choose where to send this note."><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h14M13 6.5l5.5 5.5-5.5 5.5"/></svg></button>
           <button class="icon-button" id="resend-button" type="button" aria-label="Resend" data-tip="Resend" data-tip-more="Send again as a new message. The original stays until this attempt is confirmed." hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
@@ -298,7 +319,7 @@
     let defaultsWrite = Promise.resolve();
     let models = [];
     let modelRequest = 0;
-    const MODEL_CACHE_KEY = 'prompt-notes.models.v3';
+    const MODEL_CACHE_KEY = 'prompt-notes.models.v5';
     const MODEL_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
     const modelCache = new Map();
     const modelFetches = new Map();
@@ -456,11 +477,12 @@
       indicator.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v6M12 17h.01"/></svg>';
     }
     function localDraft() {
-      return { id: `local-${crypto.randomUUID()}`, title: '', body: '', updated_at: Date.now() / 1000, dirty: false, version: 0 };
+      return { id: `local-${crypto.randomUUID()}`, title: '', body: '', updated_at: Date.now() / 1000, dirty: false, version: 0, attachments: [], pending: [] };
     }
     function currentDraft() { return drafts.find(draft => draft.id === currentKey); }
-    function isBlank(draft) { return !draft.title.trim() && !draft.body.trim(); }
-    // A draft with no title and no text is not worth keeping once the writer has moved on from it.
+    // Files count as content: a note with only a file on it is not blank.
+    function isBlank(draft) { return !draft.title.trim() && !draft.body.trim() && !draft.attachments?.length && !draft.pending?.length; }
+    // A draft with no title, no text and no files is not worth keeping once the writer has moved on from it.
     // It leaves the list at once; a copy the server already holds is deleted behind the scenes
     // (after any save under way, so that save cannot bring it back). Never a draft that dictation
     // wrote into, since a spoken turn can still land in it after the mic stops.
@@ -490,6 +512,8 @@
       bodyInput.value = draft.body;
       titleInput.readOnly = MIRROR;
       bodyInput.readOnly = MIRROR;
+      renderAttachments();
+      document.getElementById('attach-button').hidden = false;
       indicator.hidden = false;
       document.getElementById('readonly-status').hidden = true;
       document.getElementById('fired-info').hidden = true;
@@ -543,6 +567,7 @@
       if (action.error) add('problem', `Last problem: ${action.error}`);
       if (action.retry_of) add('retry', `Resent from ${action.retry_of}`);
       if (action.pending_retry_id) add('retry', 'A resend is awaiting confirmation. This original is kept until it arrives.');
+      if (action.attachments?.length) add('attachments-note', `${action.attachments.length === 1 ? 'The attached file is' : 'The attached files are'} kept here until the chat confirms ${action.attachments.length === 1 ? 'it' : 'them'}.`);
       const line = add('id-line', `Fired ${clock(action.created_at)} · ID`);
       const chip = document.createElement('button'); chip.type = 'button'; chip.className = 'id-chip'; chip.textContent = action.id;
       chip.setAttribute('aria-label', `Copy ID ${action.id}`);
@@ -559,6 +584,8 @@
       bodyInput.value = action.body;
       titleInput.readOnly = true;
       bodyInput.readOnly = true;
+      renderAttachments();
+      document.getElementById('attach-button').hidden = true;
       document.title = action.title || 'Untitled';
       hideIndicator();
       indicator.hidden = true;
@@ -681,7 +708,13 @@
       for (const draft of [...drafts].sort((a, b) => b.updated_at - a.updated_at)) {
         const row = document.createElement('button'); row.type = 'button'; row.className = 'draft-row';
         const name = document.createElement('span'); name.className = 'draft-name'; name.textContent = draft.title || 'Untitled';
-        row.append(name); row.addEventListener('click', () => displayDraft(draft));
+        row.append(name);
+        if (draft.attachments?.length) {
+          const count = document.createElement('span'); count.className = 'draft-date';
+          count.textContent = `${draft.attachments.length} file${draft.attachments.length === 1 ? '' : 's'}`;
+          row.append(count);
+        }
+        row.addEventListener('click', () => displayDraft(draft));
         const entry = document.createElement('div'); entry.className = 'draft-entry';
         const trash = document.createElement('button'); trash.type = 'button'; trash.className = 'icon-button trash-button';
         trash.setAttribute('aria-label', `Delete ${draft.title || 'Untitled'}`); setTip(trash, 'Delete draft', 'Permanently removes this draft.');
@@ -813,6 +846,15 @@
     }
     function applyModels(data) {
       models = applySubscriptions(data);
+      if (providerInput.value === 'agy' && ['gemini-4-carbon', 'gemini-4-neon'].every(id => models.some(model => model.id === id))) {
+        const allowed = ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash'];
+        models = allowed.map(id => models.find(model => model.id === id)).filter(Boolean);
+      }
+      // A cached Cursor catalog still lists Max and 500K variants; the dropdown offers these two.
+      if (chosenSubscription()?.id === 'cursor') {
+        const allowed = ['cursor/grok-4.7', 'cursor/grok-4.7-fast'];
+        models = allowed.map(id => models.find(model => model.id === id)).filter(Boolean);
+      }
       const chosen = chosenSubscription();
       const empty = chosen && !chosen.available ? `${chosen.label}: ${chosen.detail || 'not set up'}`
         : (data.available ? 'No models available' : 'Provider unavailable');
@@ -997,6 +1039,143 @@
       showList('fired');
     });
     setInterval(() => { if (activeView === 'drafts' && listMode === 'fired' || currentFired) refreshFired(); }, 2500);
+    // ---- Files: dropped, pasted or picked onto the open note, kept by the app until a chat has them ----
+    const attachmentsBox = document.getElementById('attachments');
+    const attachInput = document.getElementById('attach-input');
+    const MAX_FILE_BYTES = 25 * 1024 * 1024;   // the same limit the server holds
+    function fileSize(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      const value = bytes / 1024;
+      return value < 1024 ? `${value >= 10 ? Math.round(value) : Math.round(value * 10) / 10} KB` : `${Math.round(value / 1024 * 10) / 10} MB`;
+    }
+    function canAttach() { return !MIRROR && !currentFired && activeView === 'editor' && Boolean(currentDraft()); }
+    function attachmentChip(className, ...parts) {
+      const chip = document.createElement('span'); chip.className = `attachment ${className}`; chip.setAttribute('role', 'listitem');
+      chip.append(...parts);
+      return chip;
+    }
+    function attachmentName(item, link) {
+      // A view-only copy holds the list but not the files themselves.
+      const name = document.createElement(link && !MIRROR ? 'a' : 'span'); name.className = 'attachment-name'; name.textContent = item.name;
+      if (link && !MIRROR) { name.href = `/api/attachments/${encodeURIComponent(item.id)}`; name.target = '_blank'; name.rel = 'noopener'; }
+      return name;
+    }
+    function textSpan(className, text) { const span = document.createElement('span'); span.className = className; span.textContent = text; return span; }
+    function removeButton(label, onClick) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'attachment-remove';
+      button.setAttribute('aria-label', label); setTip(button, label.split(' ')[0] === 'Dismiss' ? 'Dismiss' : 'Remove file', 'Takes this file off the note and deletes the copy kept here.');
+      if (label.startsWith('Dismiss')) setTip(button, 'Dismiss', 'Hides this message. The file was not attached.');
+      button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+      button.addEventListener('click', () => onClick(button));
+      return button;
+    }
+    function renderAttachments() {
+      attachmentsBox.replaceChildren();
+      const draft = currentFired ? null : currentDraft();
+      const files = currentFired ? (currentFired.attachments || []) : (draft?.attachments || []);
+      for (const item of files) {
+        const chip = attachmentChip('stored', attachmentName(item, true), textSpan('attachment-size', fileSize(item.size)));
+        if (draft && !MIRROR) chip.append(removeButton(`Remove ${item.name}`, button => removeAttachment(draft, item, button)));
+        attachmentsBox.append(chip);
+      }
+      for (const entry of draft?.pending || []) {
+        if (entry.error) {
+          attachmentsBox.append(attachmentChip('failed', attachmentName(entry, false), textSpan('attachment-note', entry.error),
+            removeButton(`Dismiss ${entry.name}`, () => { draft.pending = draft.pending.filter(item => item !== entry); renderAttachments(); })));
+        } else attachmentsBox.append(attachmentChip('saving', attachmentName(entry, false), textSpan('attachment-note', 'Saving…')));
+      }
+      attachmentsBox.hidden = !attachmentsBox.children.length;
+    }
+    // The note has to be on the server before a file can belong to it, so a note that has only ever
+    // existed in the page is saved first.
+    async function ensureSavedDraft(draft) {
+      clearTimeout(timer);
+      while (saving) await delay(50);
+      if (draft.id.startsWith('local-')) { draft.dirty = true; await saveDirty(); while (saving) await delay(50); }
+      if (draft.id.startsWith('local-')) throw new Error('The note could not be saved yet. Try again.');
+    }
+    async function uploadFile(draft, file) {
+      const entry = { name: file.name, error: '' };
+      (draft.pending ||= []).push(entry);
+      const refresh = () => { if (draft === currentDraft() && !currentFired) renderAttachments(); };
+      refresh();
+      try {
+        if (file.size > MAX_FILE_BYTES) throw new Error(`Over the ${MAX_FILE_BYTES / 1024 / 1024} MB limit for one file.`);
+        await ensureSavedDraft(draft);
+        const form = new FormData(); form.append('file', file, file.name);
+        const response = await fetch(`/api/drafts/${encodeURIComponent(draft.id)}/attachments`, { method: 'POST', body: form });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.description || 'Could not attach the file.');
+        (draft.attachments ||= []).push(body);
+        draft.updated_at = Date.now() / 1000;
+        draft.pending = draft.pending.filter(item => item !== entry);
+      } catch (error) { entry.error = error.message || 'Could not attach the file.'; }
+      refresh();
+    }
+    async function attachFiles(files, skipped = []) {
+      if (!canAttach()) return;
+      const draft = currentDraft();
+      hasInteracted = true;
+      for (const name of skipped) (draft.pending ||= []).push({ name, error: 'A folder cannot be attached. Drop the files inside it.' });
+      if (skipped.length) renderAttachments();
+      // One at a time: the server checks each against the note's limits.
+      for (const file of files) await uploadFile(draft, file);
+    }
+    async function removeAttachment(draft, item, button) {
+      button.disabled = true;
+      try {
+        const response = await fetch(`/api/attachments/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        if (!response.ok && response.status !== 404) throw new Error((await response.json().catch(() => ({}))).description || 'Could not remove the file.');
+      } catch (error) {
+        button.disabled = false;
+        (draft.pending ||= []).push({ name: item.name, error: error.message || 'Could not remove the file.' });
+        renderAttachments();
+        return;
+      }
+      draft.attachments = draft.attachments.filter(other => other.id !== item.id);
+      draft.updated_at = Date.now() / 1000;
+      renderAttachments();
+    }
+    function carriesFiles(event) { return [...(event.dataTransfer?.types || [])].includes('Files'); }
+    let dragDepth = 0;
+    document.addEventListener('dragenter', event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault(); dragDepth++;
+      if (canAttach()) views.editor.classList.add('dropping');
+    });
+    document.addEventListener('dragover', event => {
+      if (!carriesFiles(event)) return;
+      // Always taken over: a file dropped where it is not wanted must not make the browser leave the page.
+      event.preventDefault();
+      event.dataTransfer.dropEffect = canAttach() ? 'copy' : 'none';
+    });
+    document.addEventListener('dragleave', event => {
+      if (!carriesFiles(event)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) views.editor.classList.remove('dropping');
+    });
+    document.addEventListener('drop', event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault(); dragDepth = 0; views.editor.classList.remove('dropping');
+      const files = [], skipped = [];
+      const items = [...(event.dataTransfer.items || [])].filter(item => item.kind === 'file');
+      if (items.length) {
+        for (const item of items) {
+          const file = item.getAsFile();
+          if (item.webkitGetAsEntry?.()?.isDirectory) skipped.push(file?.name || 'Folder');
+          else if (file) files.push(file);
+        }
+      } else files.push(...event.dataTransfer.files);
+      attachFiles(files, skipped);
+    });
+    bodyInput.addEventListener('paste', event => {
+      const files = [...(event.clipboardData?.files || [])];
+      if (!files.length) return;   // a paste of text is the note's own
+      event.preventDefault();
+      attachFiles(files);
+    });
+    document.getElementById('attach-button').addEventListener('click', () => { if (canAttach()) attachInput.click(); });
+    attachInput.addEventListener('change', () => { const files = [...attachInput.files]; attachInput.value = ''; attachFiles(files); });
     function createDraft() {
       hasInteracted = true;
       const draft = localDraft();

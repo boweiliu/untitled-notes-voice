@@ -34,9 +34,11 @@ import hashlib
 import html
 import os
 import json
+import mimetypes
 import sqlite3
 import subprocess
 import shlex
+import shutil
 import sys
 import threading
 import time
@@ -44,16 +46,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator
+from typing import Iterator
 
 from flask import Flask, Response, abort, has_request_context, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import run_simple
 
 from prompt_notes import agy_models
+from prompt_notes import attachments
 from prompt_notes import pi_subscriptions
 from prompt_notes import retired_models
 from prompt_notes import preferences
@@ -111,6 +114,8 @@ SHELL_PAGE_SCRIPT = """<script type="module">
 </script>"""
 
 app = Flask("prompt_notes", static_folder=None)
+# One file at a time reaches this app (the page uploads each separately); a larger request is refused before it is read.
+app.config["MAX_CONTENT_LENGTH"] = attachments.MAX_FILE_BYTES + 1024 * 1024
 ACTION_LABEL = "untitled_notes_voice_action"
 # The one model offered for a provider whose model the chat app cannot set (Agy): a chat is
 # created without a model pick and runs on the provider's own default.
@@ -120,7 +125,7 @@ CONFIRM_SECONDS = 360
 # A send that has not finished after this long is shown as checking.
 SENDING_SECONDS = 10
 LOGGED_PROBLEMS: dict[str, str] = {}
-REMOTE_CONNECTIONS: dict[str, tuple[float, dict[str, Any], Path]] = {}
+REMOTE_CONNECTIONS: dict[str, tuple[float, dict[str, object], Path]] = {}
 REMOTE_CONNECTION_LOCK = threading.Lock()
 
 # Machine, model and chat choices hardly ever change but are slow to collect from a
@@ -129,7 +134,7 @@ REMOTE_CONNECTION_LOCK = threading.Lock()
 # older than CHOICE_REFRESH_SECONDS, a background refresh updates it for the next ask.
 CHOICE_CACHE_FILE = "choice_cache.json"
 CHOICE_REFRESH_SECONDS = 30.0
-Choices = dict[str, Any]
+Choices = dict[str, object]
 CHOICE_CACHES: dict[Path, dict[str, tuple[float, Choices]]] = {}
 CHOICE_REFRESHING: set[tuple[Path, str]] = set()
 CHOICE_LOCK = threading.Lock()
@@ -137,7 +142,7 @@ CHOICE_COLLECT_LOCKS: dict[tuple[Path, str], threading.Lock] = {}
 
 
 @contextmanager
-def database() -> Generator[sqlite3.Connection, None, None]:
+def database() -> Iterator[sqlite3.Connection]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATA_DIR / "drafts.sqlite3", timeout=10)
     connection.row_factory = sqlite3.Row
@@ -167,6 +172,14 @@ def database() -> Generator[sqlite3.Connection, None, None]:
     for column in ("retry_of", "retry_root_id"):
         if column not in columns:
             connection.execute(f"ALTER TABLE fired_actions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+    # Files dropped on a draft. A file belongs to its draft until the draft is sent, then to the send
+    # (the first attempt's id, the root of any resends), and is deleted once the destination has confirmed it.
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS attachments ("
+        "id TEXT PRIMARY KEY, draft_id TEXT NOT NULL DEFAULT '', action_id TEXT NOT NULL DEFAULT '', "
+        "name TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, created_at REAL NOT NULL, "
+        "confirmed_at REAL, confirmed_machine TEXT NOT NULL DEFAULT '')"
+    )
     try:
         yield connection
         connection.commit()
@@ -174,14 +187,50 @@ def database() -> Generator[sqlite3.Connection, None, None]:
         connection.close()
 
 
-def draft_view(row: sqlite3.Row) -> dict[str, str | float]:
+def draft_view(row: sqlite3.Row, files: Iterable[sqlite3.Row] = ()) -> dict[str, object]:
     return {
         "id": str(row["id"]),
         "body": str(row["body"]),
         "title": str(row["title"]),
         "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]),
+        "attachments": [attachment_view(item) for item in files],
     }
+
+
+def attachments_dir() -> Path:
+    return DATA_DIR / "attachments"
+
+
+def attachment_path(row: sqlite3.Row) -> Path:
+    return attachments_dir() / str(row["id"]) / attachments.delivery_filename(str(row["name"]))
+
+
+def attachment_view(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "id": row["id"], "name": row["name"], "size": row["size"], "sha256": row["sha256"],
+        "created_at": row["created_at"], "confirmed": row["confirmed_at"] is not None,
+    }
+
+
+def attachment_rows(connection: sqlite3.Connection, *, draft_id: str = "", action_id: str = "") -> list[sqlite3.Row]:
+    """The files of one draft, or of one send (named by its first attempt's id), oldest first."""
+    column, value = ("draft_id", draft_id) if draft_id else ("action_id", action_id)
+    return connection.execute(f"SELECT * FROM attachments WHERE {column} = ? ORDER BY created_at, id", (value,)).fetchall()
+
+
+def remove_attachment_files(rows: Iterable[sqlite3.Row]) -> None:
+    for row in rows:
+        shutil.rmtree(attachments_dir() / str(row["id"]), ignore_errors=True)
+
+
+def problem(message: str, status: int) -> tuple[Response, int]:
+    return jsonify({"description": message}), status
+
+
+@app.errorhandler(413)
+def request_too_large(_error: HTTPException) -> tuple[Response, int]:
+    return problem(f"That file is over the {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB limit for one file.", 413)
 
 
 def fields_from_request() -> tuple[str, str | None]:
@@ -197,13 +246,13 @@ def fields_from_request() -> tuple[str, str | None]:
 
 
 # A machine that only follows another machine's notes (secondary-example follows primary-example, which
-# holds the real ones) has mirror.json in its data folder, written by deploy/pull_data.py
+# holds the real ones) has mirror.json in its data folder, written when the notes are copied from the machine it follows
 # each time it copies the notes over. That copy is view-only: it refuses every change, and
 # it never checks on sends, which belong to the machine that made them.
 MIRROR_FILE = "mirror.json"
 
 
-def mirror_record() -> dict[str, Any] | None:
+def mirror_record() -> dict[str, object] | None:
     """The copy's details when this machine follows another one, else None.
 
     An unreadable mirror.json still means "copy": refusing a change by mistake is cheap,
@@ -219,7 +268,7 @@ def mirror_record() -> dict[str, Any] | None:
     return record if isinstance(record, dict) else {}
 
 
-def mirror_source(record: dict[str, Any]) -> str:
+def mirror_source(record: dict[str, object]) -> str:
     source = record.get("source")
     return source if isinstance(source, str) and source else "the main machine"
 
@@ -337,11 +386,15 @@ def index() -> Response:
 def list_drafts() -> Response:
     with database() as connection:
         rows = connection.execute("SELECT * FROM drafts ORDER BY updated_at DESC").fetchall()
-    return jsonify({"drafts": [draft_view(row) for row in rows]})
+        files = connection.execute("SELECT * FROM attachments WHERE draft_id != '' ORDER BY created_at, id").fetchall()
+    by_draft: dict[str, list[sqlite3.Row]] = {}
+    for item in files:
+        by_draft.setdefault(item["draft_id"], []).append(item)
+    return jsonify({"drafts": [draft_view(row, by_draft.get(row["id"], ())) for row in rows]})
 
 
 @app.post("/api/drafts")
-def create_draft() -> Response | tuple[Response, int]:
+def create_draft() -> Response:
     body, title = fields_from_request()
     draft_id = str(uuid.uuid4())
     now = time.time()
@@ -366,27 +419,133 @@ def update_draft(draft_id: str) -> Response:
         if updated.rowcount == 0:
             abort(404, "Draft not found")
         row = connection.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
+        files = attachment_rows(connection, draft_id=draft_id)
     assert row is not None
-    return jsonify(draft_view(row))
+    return jsonify(draft_view(row, files))
 
 
 @app.delete("/api/drafts/<draft_id>")
 def delete_draft(draft_id: str) -> Response:
     with database() as connection:
+        files = attachment_rows(connection, draft_id=draft_id)
         deleted = connection.execute("DELETE FROM drafts WHERE id = ?", (draft_id,))
         if deleted.rowcount == 0:
             abort(404, "Draft not found")
+        connection.execute("DELETE FROM attachments WHERE draft_id = ?", (draft_id,))
+    # The writer deleted the draft, so its files go with it; a draft that was sent keeps them until delivery is confirmed.
+    remove_attachment_files(files)
     return jsonify({"deleted": draft_id})
 
 
-def action_view(row: sqlite3.Row) -> dict[str, Any]:
+@app.post("/api/drafts/<draft_id>/attachments")
+def attach_file(draft_id: str) -> tuple[Response, int]:
+    """Keep a file dropped on a draft in this app's data until a chat has it."""
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return problem("Choose a file to attach.", 400)
+    name = attachments.display_name(upload.filename)
+    attachment_id = str(uuid.uuid4())
+    folder = attachments_dir() / attachment_id
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / attachments.delivery_filename(name), "wb") as stored:
+            while chunk := upload.stream.read(1024 * 1024):
+                size += len(chunk)
+                if size > attachments.MAX_FILE_BYTES:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return problem(f"“{name}” is over the {attachments.MAX_FILE_BYTES // (1024 * 1024)} MB limit for one file.", 413)
+                digest.update(chunk)
+                stored.write(chunk)
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)
+        return problem(f"“{name}” could not be saved. Check that this machine has room.", 507)
+    refusal = ""
+    try:
+        with database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM drafts WHERE id = ?", (draft_id,)).fetchone() is None:
+                refusal, status = "That draft is gone, so the file was not attached.", 404
+            else:
+                count, total = connection.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments WHERE draft_id = ?", (draft_id,)
+                ).fetchone()
+                if count >= attachments.MAX_DRAFT_FILES:
+                    refusal, status = f"A note can carry {attachments.MAX_DRAFT_FILES} files at most.", 409
+                elif total + size > attachments.MAX_DRAFT_BYTES:
+                    refusal, status = f"A note can carry {attachments.MAX_DRAFT_BYTES // (1024 * 1024)} MB of files at most.", 409
+            if not refusal:
+                now = time.time()
+                connection.execute(
+                    "INSERT INTO attachments (id, draft_id, name, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (attachment_id, draft_id, name, size, digest.hexdigest(), now),
+                )
+                connection.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (now, draft_id))
+                row = connection.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    except sqlite3.Error:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    if refusal:
+        shutil.rmtree(folder, ignore_errors=True)
+        return problem(refusal, status)
+    log_event(f"draft {draft_id} attached {name!r} ({size} bytes) as {attachment_id}")
+    return jsonify(attachment_view(row)), 201
+
+
+# Types a browser can show without running anything; every other file is offered as a download.
+INLINE_ATTACHMENT_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain"}
+
+
+@app.get("/api/attachments/<attachment_id>")
+def get_attachment(attachment_id: str) -> Response:
+    """The attached file itself, as it was dropped."""
+    with database() as connection:
+        row = connection.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    if row is None or not attachment_path(row).is_file():
+        abort(404, "That file is not stored here")
+    guessed = mimetypes.guess_type(str(row["name"]))[0] or ""
+    inline = guessed in INLINE_ATTACHMENT_TYPES
+    response = send_file(
+        attachment_path(row), mimetype=guessed if inline else "application/octet-stream",
+        as_attachment=not inline, download_name=str(row["name"]),
+    )
+    # The file came from outside: whatever it is, it must not run as part of this page.
+    response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.delete("/api/attachments/<attachment_id>")
+def remove_attachment(attachment_id: str) -> tuple[Response, int] | Response:
+    """Take a file off a draft. A file of a note that was already sent stays until its delivery is confirmed."""
+    with database() as connection:
+        row = connection.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        if row is None:
+            return problem("That file is not attached to anything.", 404)
+        if not row["draft_id"]:
+            return problem("That note was already sent; its files are deleted once the chat confirms them.", 409)
+        connection.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+        connection.execute("UPDATE drafts SET updated_at = ? WHERE id = ?", (time.time(), row["draft_id"]))
+    remove_attachment_files([row])
+    return jsonify({"deleted": attachment_id})
+
+
+def action_view(row: sqlite3.Row, files: Iterable[sqlite3.Row] = ()) -> dict[str, object]:
     return {
         "id": row["id"], "title": row["title"], "body": row["body"],
         "destination": json.loads(row["destination"]), "state": row["state"],
         "chat_id": row["chat_id"], "error": row["error"],
         "retry_of": row["retry_of"], "retry_root_id": row["retry_root_id"],
         "created_at": row["created_at"], "updated_at": row["updated_at"],
+        # The files kept here until a chat confirms them; none once the send has landed.
+        "attachments": [attachment_view(item) for item in files],
     }
+
+
+def send_root(row: sqlite3.Row) -> str:
+    """The id of the first attempt of this send: the owner of its files, whichever resend is delivering."""
+    return str(row["retry_root_id"] or row["id"])
 
 
 def log_event(message: str) -> None:
@@ -395,6 +554,7 @@ def log_event(message: str) -> None:
 
 
 def set_action(action_id: str, state: str, *, chat_id: str = "", error: str = "") -> None:
+    delivered: list[sqlite3.Row] = []
     with database() as connection:
         # A dismissed send stays dismissed, however late its delivery answers.
         connection.execute(
@@ -411,6 +571,17 @@ def set_action(action_id: str, state: str, *, chat_id: str = "", error: str = ""
                     "AND state NOT IN ('landed', 'dismissed', 'superseded')",
                     (time.time(), row["retry_root_id"], row["retry_root_id"], action_id),
                 )
+            if row is not None and row["state"] == "landed":
+                # The chat has the note, and its files were stored on that machine and read back before the note
+                # was sent: only now are the local copies deleted. A file with no such confirmation stays.
+                files = attachment_rows(connection, action_id=send_root(row))
+                delivered = [item for item in files if item["confirmed_at"] is not None]
+                connection.execute(
+                    "DELETE FROM attachments WHERE action_id = ? AND confirmed_at IS NOT NULL", (send_root(row),)
+                )
+                if len(delivered) != len(files):
+                    log_event(f"send {action_id} landed but {len(files) - len(delivered)} attached file(s) were never confirmed; kept")
+    remove_attachment_files(delivered)
     log_event(f"send {action_id} now {state}" + (f" chat={chat_id}" if chat_id else "") + (f" error={error[:200]!r}" if error else ""))
 
 
@@ -427,7 +598,7 @@ def gateway_headers() -> dict[str, str]:
 
 @app.before_request
 def primary_data_proxy() -> Response | None:
-    """Configured copies use the primary machine for drafts, sends, defaults and catalogs; never fork the store."""
+    """All copies use talker for drafts, sends, defaults and catalogs; never fork the store."""
     if mirror_record() is not None:
         return None  # A declared view-only follower keeps its offline readable copy.
     if not PRIMARY_MACHINE or PRIMARY_MACHINE == os.environ.get("MNGR_AGENT_ID", ""):
@@ -443,7 +614,7 @@ q=urllib.request.Request('http://127.0.0.1:8096'+r['path'],method=r['method'],
 try: x=urllib.request.urlopen(q,timeout=180)
 except urllib.error.HTTPError as e: x=e
 print(json.dumps({'status':x.status,'body':base64.b64encode(x.read()).decode(),
- 'headers':{k:v for k,v in x.headers.items() if k.lower() in ('content-type','cache-control','cross-origin-opener-policy','cross-origin-embedder-policy')}}))
+ 'headers':{k:v for k,v in x.headers.items() if k.lower() in ('content-type','cache-control','cross-origin-opener-policy','cross-origin-embedder-policy','content-disposition','content-security-policy','x-content-type-options')}}))
 """
     try:
         result = run_machine_python(PRIMARY_MACHINE, script, json.dumps({
@@ -454,7 +625,7 @@ print(json.dumps({'status':x.status,'body':base64.b64encode(x.read()).decode(),
         answer = json.loads(result.stdout)
         return Response(base64.b64decode(answer["body"]), status=answer["status"], headers=answer["headers"])
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        abort(503, "The primary machine is unavailable. Your saved notes remain there; try again shortly.")
+        abort(503, "Talker is unavailable. Your saved notes remain on talker; try again shortly.")
 
 
 def destination_defaults() -> Choices:
@@ -471,8 +642,8 @@ def selector_snapshot() -> Choices:
     return {
         "defaults": destination_defaults(),
         "machines": entries.get("machines", (0, None))[1],
-        "catalogs": {key.removeprefix("models-v4:"): {"savedAt": saved_at * 1000, "data": without_retired(value)}
-                     for key, (saved_at, value) in entries.items() if key.startswith("models-v4:")},
+        "catalogs": {key.removeprefix("models-v5:"): {"savedAt": saved_at * 1000, "data": without_retired(value)}
+                     for key, (saved_at, value) in entries.items() if key.startswith("models-v5:")},
     }
 
 
@@ -574,7 +745,7 @@ def wants_fresh() -> bool:
     return request.args.get("fresh") == "1"
 
 
-def remote_connection(machine: str) -> tuple[dict[str, Any], Path]:
+def remote_connection(machine: str) -> tuple[dict[str, object], Path]:
     # One grant/key per host, reused across the simultaneous model warmups.
     with REMOTE_CONNECTION_LOCK:
         cached = REMOTE_CONNECTIONS.get(machine)
@@ -585,7 +756,7 @@ def remote_connection(machine: str) -> tuple[dict[str, Any], Path]:
         return connection, key
 
 
-def request_remote_connection(machine: str) -> tuple[dict[str, Any], Path]:
+def request_remote_connection(machine: str) -> tuple[dict[str, object], Path]:
     gateway = os.environ.get("LATCHKEY_GATEWAY", "")
     if not gateway:
         raise OSError("Linked machines are unavailable")
@@ -635,12 +806,20 @@ def chat_request(machine: str, method: str, path: str, payload: dict | None = No
     return int(response["status"]), response["body"]
 
 
-def run_machine_python(machine: str, script: str, stdin_text: str, timeout: int) -> subprocess.CompletedProcess:
+def run_command(command: list[str], stdin: str | bytes, timeout: int) -> subprocess.CompletedProcess:
+    """Run ``command`` with ``stdin`` (text, or the raw bytes of a file) and answer with its output as text."""
+    raw = subprocess.run(
+        command, input=stdin if isinstance(stdin, bytes) else stdin.encode(), capture_output=True, timeout=timeout, check=False
+    )
+    return subprocess.CompletedProcess(
+        raw.args, raw.returncode, raw.stdout.decode(errors="replace"), raw.stderr.decode(errors="replace")
+    )
+
+
+def run_machine_python(machine: str, script: str, stdin_text: str | bytes, timeout: int) -> subprocess.CompletedProcess:
     """Run ``python3 -c script`` on a linked machine (here, for this machine) with ``stdin_text`` on stdin."""
     if not machine or machine == os.environ.get("MNGR_AGENT_ID", ""):
-        result = subprocess.run(
-            ["python3", "-c", script], input=stdin_text, text=True, capture_output=True, timeout=timeout, check=False,
-        )
+        result = run_command(["python3", "-c", script], stdin_text, timeout)
         if result.returncode:
             raise OSError(f"This machine's helper failed: {result.stderr[-200:].strip()}")
         return result
@@ -650,7 +829,7 @@ def run_machine_python(machine: str, script: str, stdin_text: str, timeout: int)
         "-o", "ConnectTimeout=12", "-p", str(connection["port"]),
         f"{connection['user']}@{connection['host']}", f"python3 -c {shlex.quote(script)}",
     ]
-    result = subprocess.run(command, input=stdin_text, text=True, capture_output=True, timeout=timeout, check=False)
+    result = run_command(command, stdin_text, timeout)
     if result.returncode:
         with REMOTE_CONNECTION_LOCK:
             REMOTE_CONNECTIONS.pop(machine, None)
@@ -660,6 +839,7 @@ def run_machine_python(machine: str, script: str, stdin_text: str, timeout: int)
 
 AGY_REMOTE_SOURCE = (Path(__file__).parent / "agy_remote.py").read_text()
 PI_REMOTE_SOURCE = (Path(__file__).parent / "pi_remote.py").read_text()
+ATTACH_REMOTE_SOURCE = (Path(__file__).parent / "attach_remote.py").read_text()
 
 
 def machine_helper(machine: str, source: str, subject: str, request: dict, timeout: int) -> dict:
@@ -748,7 +928,7 @@ def put_agy_on_model(machine: str, chat_id: str, name: str, label: str, rows: li
     raise ValueError(f"Agy would not switch to {label} ({answer.get('detail') or 'the chat app still shows the old model'})")
 
 
-def deliver_agy_chat(action_id: str, row: sqlite3.Row, destination: dict, account: dict) -> None:
+def deliver_agy_chat(action_id: str, row: Mapping[str, object], destination: dict, account: dict) -> None:
     """A new Agy chat on a chosen model: create it empty, change its model, check, then send the note.
 
     The chat app cannot set Agy's model (it only reads it), so the model is changed in the chat's own
@@ -766,7 +946,20 @@ def deliver_agy_chat(action_id: str, row: sqlite3.Row, destination: dict, accoun
     )
 
 
-def deliver_pi_chat(action_id: str, row: sqlite3.Row, destination: dict, account: dict) -> None:
+def deliver_cursor_chat(action_id: str, row: Mapping[str, object], destination: dict, account: dict) -> None:
+    """A new Cursor chat: link the Cursor add-on so the chat loads it, then set its model and effort
+    the same way a pi-dev chat does. Without the add-on the chat would start on pi's own default."""
+    machine = destination.get("machine", "")
+    try:
+        prepared = pi_remote(machine, {"op": "prepare_cursor"}, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Cursor's Pi add-on could not be linked on the selected machine ({exc})") from exc
+    if not prepared.get("ok"):
+        raise ValueError(str(prepared.get("detail") or "Cursor's Pi add-on is not installed on the selected machine"))
+    deliver_pi_chat(action_id, row, destination, account)
+
+
+def deliver_pi_chat(action_id: str, row: Mapping[str, object], destination: dict, account: dict) -> None:
     """A new pi-dev chat: created empty, put on its model and effort through pi's own model mailbox
     (the file the chat app itself writes for a switch), checked against pi's report, then sent the note.
 
@@ -791,7 +984,7 @@ def deliver_pi_chat(action_id: str, row: sqlite3.Row, destination: dict, account
 
 
 def deliver_after_model_change(
-    action_id: str, row: sqlite3.Row, destination: dict, account: dict, label: str,
+    action_id: str, row: Mapping[str, object], destination: dict, account: dict, label: str,
     put_on_model: Callable[[str, dict], None],
 ) -> None:
     """Create an empty chat, ``put_on_model`` it, then send the note; an empty chat that could not be
@@ -833,6 +1026,59 @@ def deliver_after_model_change(
     raise ValueError(f"The chat was created on {label}, but the note may not have arrived")
 
 
+class AttachmentDeliveryError(ValueError):
+    """A file could not be put on the destination machine. Nothing was sent to a chat, so the send needs attention."""
+
+
+def upload_attachment(machine: str, row: sqlite3.Row) -> str:
+    """One kept file, stored by the destination machine's chat service and read back there: its path on that machine."""
+    label = str(row["name"])
+    try:
+        data = attachment_path(row).read_bytes()
+    except OSError as exc:
+        raise AttachmentDeliveryError(f"The attached file “{label}” is no longer stored here ({exc.strerror or exc})") from exc
+    checksum = hashlib.sha256(data).hexdigest()
+    if len(data) != row["size"] or checksum != row["sha256"]:
+        raise AttachmentDeliveryError(f"The attached file “{label}” changed on disk after it was attached")
+    local = not machine or machine == os.environ.get("MNGR_AGENT_ID", "")
+    header = {
+        "name": attachments.delivery_filename(label), "size": len(data), "sha256": checksum,
+        "chat_url": CHAT_BASE_URL if local else "http://127.0.0.1:8010",
+    }
+    try:
+        result = run_machine_python(
+            machine, ATTACH_REMOTE_SOURCE, json.dumps(header).encode() + b"\n" + data, 120 + len(data) // (256 * 1024)
+        )
+        answer = json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
+        raise AttachmentDeliveryError(f"The attached file “{label}” could not be put on the selected machine ({exc})") from exc
+    if not isinstance(answer, dict) or not answer.get("ok") or not isinstance(answer.get("path"), str):
+        detail = answer.get("detail") if isinstance(answer, dict) else ""
+        raise AttachmentDeliveryError(f"The attached file “{label}” was not confirmed on the selected machine ({detail or 'no answer'})")
+    return answer["path"]
+
+
+def with_uploaded_attachments(action_id: str, row: sqlite3.Row, machine: str) -> Mapping[str, object]:
+    """The send's row with its text followed by where each file now is, once every file is confirmed on the machine.
+
+    The local copies are kept: only a landed send deletes them (``set_action``). Each confirmation is recorded on its
+    file so that rule can tell a delivered file from one that never got there.
+    """
+    with database() as connection:
+        files = attachment_rows(connection, action_id=send_root(row))
+    if not files:
+        return row
+    paths = []
+    for item in files:
+        paths.append(upload_attachment(machine, item))
+        with database() as connection:
+            connection.execute(
+                "UPDATE attachments SET confirmed_at = ?, confirmed_machine = ? WHERE id = ?", (time.time(), machine, item["id"])
+            )
+        log_event(f"send {action_id} attached {item['name']!r} confirmed on {machine or 'this machine'} at {paths[-1]}")
+    return {**dict(row), "body": attachments.message_with_attachments(str(row["body"]), paths)}
+
+
 def deliver_action(action_id: str) -> None:
     with database() as connection:
         row = connection.execute("SELECT * FROM fired_actions WHERE id = ?", (action_id,)).fetchone()
@@ -841,14 +1087,21 @@ def deliver_action(action_id: str) -> None:
     destination = json.loads(row["destination"])
     machine = destination.get("machine", "")
     try:
+        row = with_uploaded_attachments(action_id, row, machine)
         if destination["mode"] == "new":
             status, accounts = chat_request(machine, "GET", "/api/accounts", timeout=12)
             if status != 200 or not isinstance(accounts, dict):
                 raise ValueError("Accounts are unavailable on the selected machine")
             harness = PROVIDER_HARNESSES[destination["provider"]]
             candidates = [item for item in accounts.get("accounts", []) if item.get("harness") == harness]
-            # A pi-dev send names its subscription's account; an older one (or another provider) takes the first.
+            # A pi-dev send names its subscription's account. Another provider takes the first.
+            # Cursor is one of those subscriptions, and it never falls back to a different pi account.
             account = next((item for item in candidates if item.get("id") == destination.get("account_id")), None)
+            if destination.get("subscription") == "cursor":
+                if account is None:
+                    raise ValueError("Cursor is not connected on the selected machine")
+                deliver_cursor_chat(action_id, row, destination, account)
+                return
             if account is None and destination.get("account_id"):
                 raise ValueError("That subscription is no longer set up on the selected machine")
             account = account or (candidates[0] if candidates else None)
@@ -953,7 +1206,7 @@ def check_uncertain_actions() -> None:
 
 
 @app.post("/api/fire")
-def fire_draft() -> Response | tuple[Response, int]:
+def fire_draft() -> Response:
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict) or not isinstance(payload.get("draft_id"), str) or not isinstance(payload.get("destination"), dict):
         abort(400, "Choose a draft and destination")
@@ -981,7 +1234,8 @@ def fire_draft() -> Response | tuple[Response, int]:
         draft = connection.execute("SELECT * FROM drafts WHERE id = ?", (payload["draft_id"],)).fetchone()
         if draft is None:
             abort(404, "Draft not found")
-        if not draft["body"].strip():
+        kept = attachment_rows(connection, draft_id=draft["id"])
+        if not draft["body"].strip() and not kept:
             abort(400, "Write something first")
         now = time.time()
         connection.execute(
@@ -990,13 +1244,16 @@ def fire_draft() -> Response | tuple[Response, int]:
             (action_id, draft["id"], draft["title"], draft["body"], json.dumps(destination), now, now),
         )
         connection.execute("DELETE FROM drafts WHERE id = ?", (draft["id"],))
+        # The files stay on disk where they are; they now belong to this send.
+        connection.execute("UPDATE attachments SET action_id = ?, draft_id = '' WHERE draft_id = ?", (action_id, draft["id"]))
         row = connection.execute("SELECT * FROM fired_actions WHERE id = ?", (action_id,)).fetchone()
+        files = attachment_rows(connection, action_id=action_id)
     log_event(
         f"send {action_id} fired title={draft['title'][:60]!r} mode={destination['mode']} "
         f"machine={destination.get('machine_name') or destination.get('machine') or ''!r}"
     )
     threading.Thread(target=deliver_action, args=(action_id,), daemon=True).start()
-    return jsonify(action_view(row)), 202
+    return jsonify(action_view(row, files)), 202
 
 
 @app.get("/api/fired")
@@ -1005,7 +1262,8 @@ def list_fired() -> Response:
         rows = connection.execute(
             "SELECT * FROM fired_actions WHERE state NOT IN ('landed', 'dismissed', 'superseded') ORDER BY created_at DESC"
         ).fetchall()
-    actions = [shown_action(row) for row in rows]
+        files = {send_root(row): attachment_rows(connection, action_id=send_root(row)) for row in rows}
+    actions = [shown_action(row, files[send_root(row)]) for row in rows]
     for item in actions:
         root = item["retry_root_id"] or item["id"]
         item["pending_retry_id"] = next((other["id"] for other in actions if other["retry_root_id"] == root
@@ -1014,7 +1272,7 @@ def list_fired() -> Response:
 
 
 @app.post("/api/fired/<action_id>/resend")
-def resend_fired(action_id: str) -> Response | tuple[Response, int]:
+def resend_fired(action_id: str) -> Response:
     """A fresh delivery of the same text and destination, retaining every attempt."""
     with database() as connection:
         # Serialize double clicks and retries from multiple browsers.
@@ -1030,7 +1288,7 @@ def resend_fired(action_id: str) -> Response | tuple[Response, int]:
             (root, action_id),
         ).fetchone()
         if pending is not None:
-            return jsonify(action_view(pending)), 202
+            return jsonify(action_view(pending, attachment_rows(connection, action_id=root))), 202
         retry_id = str(uuid.uuid4())
         now = time.time()
         connection.execute(
@@ -1040,13 +1298,14 @@ def resend_fired(action_id: str) -> Response | tuple[Response, int]:
              now, now, action_id, root),
         )
         row = connection.execute("SELECT * FROM fired_actions WHERE id = ?", (retry_id,)).fetchone()
+        files = attachment_rows(connection, action_id=root)
     log_event(f"send {retry_id} resends {action_id}")
     threading.Thread(target=deliver_action, args=(retry_id,), daemon=True).start()
-    return jsonify(action_view(row)), 202
+    return jsonify(action_view(row, files)), 202
 
 
-def shown_action(row: sqlite3.Row) -> dict[str, Any]:
-    item = action_view(row)
+def shown_action(row: sqlite3.Row, files: Iterable[sqlite3.Row] = ()) -> dict[str, object]:
+    item = action_view(row, files)
     if item["state"] == "sending" and time.time() - float(item["updated_at"]) > SENDING_SECONDS:
         item["state"] = "checking"
     return item
@@ -1078,7 +1337,7 @@ def chat_json(path: str) -> object:
         abort(503, "Chat choices are temporarily unavailable")
 
 
-def studio_workspaces() -> dict[str, Any] | None:
+def studio_workspaces() -> dict[str, object] | None:
     gateway = os.environ.get("LATCHKEY_GATEWAY", "")
     password = os.environ.get("LATCHKEY_GATEWAY_PASSWORD", "")
     if not gateway or not password:
@@ -1126,15 +1385,18 @@ def chat_models(provider: str) -> Response:
         abort(404)
     machine = request.args.get("machine", "") or os.environ.get("MNGR_AGENT_ID", "")
     return jsonify(without_retired(cached_choice(
-        f"models-v4:{machine}:{provider}", lambda: collect_models(provider, harness, machine), fresh=wants_fresh()
+        f"models-v5:{machine}:{provider}", lambda: collect_models(provider, harness, machine), fresh=wants_fresh()
     )))
 
 
 def without_retired(choices: object) -> object:
-    """A model list minus the models OpenCode retired, so a list saved before they were retired never offers them."""
+    """A saved model list as it is offered today: minus the models OpenCode retired, and with each Claude
+    family cut to its newest version, so a list saved before either rule never offers what it now hides."""
     if not isinstance(choices, dict) or not isinstance(choices.get("models"), list):
         return choices
     models = [model for model in choices["models"] if not (isinstance(model, dict) and model.get("id") in retired_models.RETIRED)]
+    if all(isinstance(model, dict) for model in models):
+        models = pi_subscriptions.newest_claude_only(models)
     return {**choices, "models": models}
 
 
@@ -1167,22 +1429,23 @@ def collect_models(provider: str, harness: str, machine: str) -> Choices:
     if not isinstance(catalogs, dict) or not isinstance(accounts_payload, (dict, list)):
         abort(503, "Chat choices are temporarily unavailable")
     accounts = accounts_payload if isinstance(accounts_payload, list) else accounts_payload.get("accounts", [])
+    pi_accounts = [item for item in accounts if item.get("harness") == "pi-coding"]
     if harness == "pi-coding":
-        return collect_pi_models(provider, harness, machine, [item for item in accounts if item.get("harness") == harness])
+        return collect_pi_models(provider, harness, machine, pi_accounts)
     account = next((item for item in accounts if item.get("harness") == harness), None)
     catalog = catalogs.get(harness, {})
-    if catalog.get("switch_mode") == "read_only":
+    if (harness == "antigravity" and catalog.get("switch_mode")) or catalog.get("switch_mode") == "read_only":
         # The chat app only reads this provider's model (Agy's is changed in its terminal) and drops a
         # pick made for a new chat. A chat on the provider's own default is always on offer; Agy's other
         # models are what `agy models` lists on that machine, reached by changing the model in its terminal.
-        models: list[dict[str, Any]] = []
+        models = []
         if account is not None:
-            models.append({"id": PROVIDER_DEFAULT_MODEL, "label": f"{provider.capitalize()}'s own default model", "efforts": []})
             if harness == "antigravity":
                 try:
                     models += agy_models.model_choices(agy_model_rows(machine, account["id"]))
                 except ValueError as exc:
                     log_event(f"agy models on {machine or 'this machine'}: {exc}")
+            models.append({"id": PROVIDER_DEFAULT_MODEL, "label": f"{provider.capitalize()}'s own default model", "efforts": []})
         return {"provider": provider, "harness": harness, "available": account is not None, "models": models}
     options = catalog.get("options", [])
     if account is not None:
@@ -1213,7 +1476,9 @@ def collect_pi_models(provider: str, harness: str, machine: str, pi_accounts: li
     answers: dict[str, dict] = {}
     if pi_accounts:
         try:
-            answer = pi_remote(machine, {"op": "subscriptions", "account_ids": [item["id"] for item in pi_accounts]}, timeout=90)
+            answer = pi_remote(machine, {
+                "op": "subscriptions", "account_ids": [item["id"] for item in pi_accounts],
+            }, timeout=90)
         except (OSError, subprocess.SubprocessError) as exc:
             log_event(f"pi-dev subscriptions on {machine or 'this machine'}: {exc}")
             abort(503, "Selected machine's models are unavailable")
@@ -1268,7 +1533,6 @@ def save_destination_defaults() -> Response:
         preferences.validate(payload)
     except ValueError as error:
         abort(400, str(error))
-    assert isinstance(payload, dict)
     if len(json.dumps(payload)) > 262144:
         abort(400, "Too many defaults")
     with database() as connection:

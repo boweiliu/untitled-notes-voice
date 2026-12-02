@@ -6,8 +6,6 @@ that have several rows. ``model_choices`` groups the rows the way the picker doe
 its efforts), ``find_row`` turns a choice back into a row, and ``swap_plan`` turns a row into what
 to type and where to put the slider.
 """
-from typing import Any
-
 import re
 
 EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -24,7 +22,7 @@ def parse_models(text: str) -> list[dict[str, str]]:
     return rows
 
 
-def swap_plan(label: str, rows: list[dict[str, str]]) -> dict[str, Any]:
+def swap_plan(label: str, rows: list[dict[str, str]]) -> dict[str, object]:
     """What to search for, and the effort slider's length and position, to reach ``label``."""
     base, tier = _tier({"label": label})
     levels = sorted({level for name, level in map(_tier, rows) if name == base and level}, key=_level_order)
@@ -35,7 +33,7 @@ def swap_plan(label: str, rows: list[dict[str, str]]) -> dict[str, Any]:
 def _tier(row: dict[str, str]) -> tuple[str, str]:
     """A row's model name and effort level ("Claude Opus 5.5", "high"); no level for a row without one."""
     match = TIERED_LABEL.match(row["label"])
-    return (match["base"], match["tier"].lower()) if match else (row["label"], "")
+    return (match["base"], match["tier"].lower()) if match and match["tier"].lower() in EFFORT_ORDER else (row["label"], "")
 
 
 def model_slug(row: dict[str, str]) -> str:
@@ -48,9 +46,9 @@ def _level_order(level: str) -> int:
     return EFFORT_ORDER.index(level) if level in EFFORT_ORDER else len(EFFORT_ORDER)
 
 
-def model_choices(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
+def model_choices(rows: list[dict[str, str]]) -> list[dict[str, object]]:
     """The models of ``agy models`` as the picker shows them: each once, with its efforts, lowest first."""
-    groups: dict[str, dict[str, Any]] = {}
+    groups: dict[str, dict[str, object]] = {}
     for row in rows:
         base, tier = _tier(row)
         group = groups.setdefault(model_slug(row), {"id": model_slug(row), "label": base, "efforts": []})
@@ -58,7 +56,8 @@ def model_choices(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
             group["efforts"].append(tier)
     for group in groups.values():
         group["efforts"].sort(key=_level_order)
-    return list(groups.values())
+    preferred = ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash")
+    return sorted(groups.values(), key=lambda group: preferred.index(group["id"]) if group["id"] in preferred else len(preferred))
 
 
 def find_row(rows: list[dict[str, str]], model: str, effort: str) -> dict[str, str] | None:

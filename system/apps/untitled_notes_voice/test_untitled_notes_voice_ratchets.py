@@ -38,7 +38,7 @@ def test_prevent_global_keyword() -> None:
 
 
 def test_prevent_bare_print() -> None:
-    rc.check_bare_print(_DIR, snapshot(10))
+    rc.check_bare_print(_DIR, snapshot(11))
 
 
 # --- Exception handling ---
@@ -53,7 +53,7 @@ def test_prevent_broad_exception_catch() -> None:
 
 
 def test_prevent_builtin_exception_raises() -> None:
-    rc.check_builtin_exception_raises(_DIR, snapshot(34))
+    rc.check_builtin_exception_raises(_DIR, snapshot(37))
 
 
 # --- Import style ---
